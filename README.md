@@ -15,7 +15,7 @@ Cargo is built on Ghostty's engine, so the terminal itself is the same. The diff
 - **You see every session at a glance.** Each open tab shows its state in the sidebar: Ready, Working, Needs you, or Done. The one waiting on you is the only thing in color.
 - **Every past session is one click away.** The sidebar lists every Claude Code session on your Mac, from every folder, newest first. Search by name or folder, click one, and it resumes in the folder it started in.
 - **Sessions carry names you choose.** Rename a tab or a past session. The name is saved in the same record Claude Code uses for its own, so it stays with the session.
-- **Old sessions can go.** Move a past session to the Trash from its row. It lands in the Mac's Trash, so it can come back.
+- **Old sessions can go.** Move a past session to the Trash from its row, or Shift-click to pick several and move them together. It lands in the Mac's Trash, so it can come back.
 - **It gets out of the way.** Command-B hides the sidebar and leaves only the shell.
 - **Nothing of yours is changed.** Cargo hands its hooks to each session it starts. Your Claude Code settings file is never edited.
 

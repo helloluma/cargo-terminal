@@ -5,7 +5,7 @@ mod theme;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AssetSource, Bounds, ClickEvent, Context, Div,
@@ -73,6 +73,16 @@ struct Root {
     rename_focus: FocusHandle,
     /// Id of the past session whose row asks "Move to Trash?".
     trash_ask: Option<String>,
+    /// Ids of past sessions picked to go to the Trash together. While any is picked, a
+    /// click on a past row picks or drops it.
+    picked: Vec<String>,
+    /// The row clicked last while picking: a Shift-click takes every row from it to the new one.
+    pick_from: Option<String>,
+    /// When "Move to Trash" was pressed for the picked rows: the bar asks from then on.
+    pick_ask: Option<Instant>,
+    /// A newer read of the sessions arrived while rows were being picked and was not shown:
+    /// a list that moves under the pointer picks the wrong row. Read again once picking ends.
+    held: bool,
     /// One line under the search field when something asked for could not be done.
     notice: Option<String>,
     /// Set by TERMINAL_BETA_POSE=rename|trash|marks|hidden, to capture what otherwise
@@ -153,6 +163,10 @@ impl Root {
             rename: None,
             rename_focus,
             trash_ask: None,
+            picked: Vec::new(),
+            pick_from: None,
+            pick_ask: None,
+            held: false,
             notice: None,
             pose,
             tabs: Vec::new(),
@@ -382,6 +396,12 @@ impl Root {
                 changed = true;
             }
         }
+        if !self.picked.is_empty() {
+            changed |= self.prune_picks();
+        }
+        if self.held && self.picked.is_empty() {
+            (self.held, reread) = (false, true);
+        }
         if reread {
             self.rescan(cx);
         }
@@ -414,6 +434,10 @@ impl Root {
                     } else {
                         tab.title = session.title.clone().into();
                     }
+                }
+                if !this.picked.is_empty() {
+                    this.held = true;
+                    return;
                 }
                 eprintln!("terminal-beta: read {} past sessions", library.len());
                 this.library = Some(library);
@@ -462,16 +486,146 @@ impl Root {
 
     /// Puts the first past session in the state TERMINAL_BETA_POSE names, once.
     fn strike_pose(&mut self) {
-        let first = self.past_sessions().first().map(|s| (s.id.clone(), s.title.clone()));
-        let Some((id, text)) = first else {
+        let past: Vec<_> =
+            self.past_sessions().iter().take(3).map(|s| (s.id.clone(), s.title.clone())).collect();
+        let Some((id, text)) = past.first().cloned() else {
             return;
         };
-        match self.pose.as_deref() {
+        match self.pose.take().as_deref() {
             Some("rename") => self.rename = Some(Rename { target: Target::Session(id), text }),
             Some("trash") => self.trash_ask = Some(id),
-            _ => return,
+            Some(pose @ ("select" | "select-ask")) => {
+                self.pick_ask = (pose == "select-ask").then(Instant::now);
+                self.picked = past.into_iter().map(|(id, _)| id).collect();
+            }
+            pose => self.pose = pose.map(str::to_owned),
         }
-        self.pose = None;
+    }
+
+    /// A click on a past row while picking, or the Shift-click that starts it. Shift takes
+    /// every row from the one clicked last to this one.
+    fn pick(&mut self, id: &str, shift: bool, cx: &mut Context<Self>) {
+        (self.rename, self.trash_ask, self.notice, self.pick_ask) = (None, None, None, None);
+        self.prune_picks();
+        if shift {
+            let more = {
+                let past = self.past_sessions();
+                let list: Vec<&str> = past.iter().map(|session| session.id.as_str()).collect();
+                span(&list, self.pick_from.as_deref(), id)
+            };
+            for id in more {
+                if !self.picked.contains(&id) {
+                    self.picked.push(id);
+                }
+            }
+        } else if let Some(at) = self.picked.iter().position(|picked| picked == id) {
+            self.picked.remove(at);
+        } else {
+            self.picked.push(id.to_owned());
+        }
+        self.pick_from = (!self.picked.is_empty()).then(|| id.to_owned());
+        cx.notify();
+    }
+
+    fn drop_picks(&mut self) {
+        self.picked.clear();
+        (self.pick_from, self.pick_ask) = (None, None);
+    }
+
+    /// A picked row that left the list (opened in a tab since) is no longer picked. True
+    /// when that changed something.
+    // shortcut: a tab's Claude ending or resuming another session while rows are being
+    // picked still moves the list by one row; freeze the open tabs' sessions too if it bites.
+    fn prune_picks(&mut self) -> bool {
+        let listed: Vec<String> = self
+            .past_sessions()
+            .iter()
+            .filter(|session| self.picked.contains(&session.id))
+            .map(|session| session.id.clone())
+            .collect();
+        let changed = listed.len() != self.picked.len();
+        self.picked = listed;
+        if self.picked.is_empty() {
+            self.drop_picks();
+        }
+        changed
+    }
+
+    fn move_picked(&mut self, cx: &mut Context<Self>) {
+        self.edits += 1;
+        let projects = projects_dir(&self.home);
+        // Only rows in the list go: never a session that has since been opened in a tab.
+        let files: Vec<PathBuf> = self
+            .past_sessions()
+            .iter()
+            .filter(|session| self.picked.contains(&session.id))
+            .map(|session| session.path.clone())
+            .collect();
+        self.drop_picks();
+        // shortcut: runs on the window's own thread; move it off if hundreds at once drag.
+        let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let mut stayed = sessions::trash_all(&projects, &files);
+        if let Some(library) = &mut self.library {
+            library.retain(|session| !files.contains(&session.path.as_path()) || session.path.exists());
+        }
+        self.notice = match stayed.len() {
+            0 => None,
+            1 => stayed.pop(),
+            count => Some(format!("{count} sessions could not be moved and stayed.")),
+        };
+        cx.notify();
+    }
+
+    /// Sits under the list while past sessions are picked: how many, then the one question.
+    fn pick_bar(&self, count: usize, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let sessions = if count == 1 { "session" } else { "sessions" };
+        let (line, quiet, acts) = if self.pick_ask.is_some() {
+            (format!("Move {count} {sessions} to the Trash?"), "Keep", "Move")
+        } else {
+            (format!("{count} selected"), "Cancel", "Move to Trash")
+        };
+        div()
+            .flex_none()
+            .mx(px(8.))
+            .mb(px(8.))
+            .p(px(10.))
+            .rounded(px(10.))
+            .bg(t.fill_selected)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(line))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(small_button("pick-quiet", quiet, false, t).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            // Keep goes back to the picked rows; Cancel lets them all go.
+                            if this.pick_ask.take().is_none() {
+                                this.drop_picks();
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    .child(small_button("pick-acts", acts, true, t).on_click(cx.listener(
+                        |this, event: &ClickEvent, _, cx| {
+                            // The question lands where the button was: a double-click must
+                            // not answer it.
+                            if event.click_count() > 1 {
+                                return;
+                            }
+                            match this.pick_ask {
+                                None => this.pick_ask = Some(Instant::now()),
+                                // A second press on the same spot right after is not an answer.
+                                Some(asked) if asked.elapsed() < ASK_SETTLES => {}
+                                Some(_) => this.move_picked(cx),
+                            }
+                            cx.notify();
+                        },
+                    ))),
+            )
     }
 
     fn filter_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -493,6 +647,8 @@ impl Root {
             _ if type_into(&mut self.filter, keystroke) => {}
             _ => return,
         }
+        // The list just changed: a row picked before may be out of view now.
+        self.drop_picks();
         cx.stop_propagation();
         cx.notify();
     }
@@ -611,6 +767,7 @@ impl Root {
             Some(_) => Some(format!("No session matches \"{}\"", self.filter)),
         };
         let now = SystemTime::now();
+        let picked = past.iter().filter(|session| self.picked.contains(&session.id)).count();
 
         div()
             .w(px(SIDEBAR_WIDTH))
@@ -743,9 +900,10 @@ impl Root {
                     .children(
                         past.into_iter()
                             .enumerate()
-                            .map(|(index, session)| self.past_row(index, session, now, t, cx)),
+                            .map(|(index, session)| self.past_row(index, session, now, picked > 0, t, cx)),
                     ),
             )
+            .when(picked > 0, |sidebar| sidebar.child(self.pick_bar(picked, t, cx)))
     }
 
     fn past_row(
@@ -753,6 +911,7 @@ impl Root {
         index: usize,
         session: &SessionMeta,
         now: SystemTime,
+        picking: bool,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -795,6 +954,22 @@ impl Root {
             display_path(&session.last_cwd, &self.home),
             when(session.modified, now)
         );
+        if picking {
+            // Picking several: a click picks or drops the row, and the marks stay away.
+            let picked = self.picked.contains(&session.id);
+            return row(("past", index), t)
+                .when(picked, |row| row.bg(t.fill_selected))
+                .when(!picked, |row| row.hover(move |style| style.bg(t.fill_hover)))
+                .active(move |style| style.bg(t.fill_pressed))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.pick(&resume_id, event.modifiers().shift, cx);
+                }))
+                .child(row_text(session.title.clone(), FontWeight::NORMAL, place, t.text_secondary))
+                .when(picked, |row| {
+                    row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary))
+                })
+                .into_any_element();
+        }
         let group = SharedString::from(format!("past-{index}"));
         let posed = index == 0 && self.pose.as_deref() == Some("marks");
         row(("past", index), t)
@@ -804,8 +979,11 @@ impl Root {
             .hover(move |style| style.bg(t.fill_hover))
             .active(move |style| style.bg(t.fill_pressed))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                // The list moves under the pointer: a second click would open another one.
-                if event.click_count() < 2 {
+                if event.modifiers().shift {
+                    // A Shift-click starts picking several to move to the Trash.
+                    this.pick(&resume_id, true, cx);
+                } else if event.click_count() < 2 {
+                    // The list moves under the pointer: a second click would open another one.
                     this.resume(&resume_id, window, cx);
                 }
             }))
@@ -1091,6 +1269,7 @@ impl AssetSource for Icons {
             "rename.svg" => include_bytes!("icons/rename.svg"),
             "trash.svg" => include_bytes!("icons/trash.svg"),
             "close.svg" => include_bytes!("icons/close.svg"),
+            "check.svg" => include_bytes!("icons/check.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(icon)))
@@ -1126,6 +1305,19 @@ fn type_into(text: &mut String, keystroke: &Keystroke) -> bool {
         _ => return false,
     }
     true
+}
+
+/// How long the question "Move n sessions to the Trash?" must be up before Move answers it.
+const ASK_SETTLES: Duration = Duration::from_millis(800);
+
+/// The ids from `from` to `to` in list order, both ends included, whichever comes first.
+/// Only `to` when `from` is not in the list.
+fn span(list: &[&str], from: Option<&str>, to: &str) -> Vec<String> {
+    let at = |id: &str| list.iter().position(|listed| *listed == id);
+    match (from.and_then(at), at(to)) {
+        (Some(a), Some(b)) => list[a.min(b)..=a.max(b)].iter().map(|id| (*id).to_owned()).collect(),
+        _ => vec![to.to_owned()],
+    }
 }
 
 /// Where Claude Code keeps its sessions. TERMINAL_BETA_PROJECTS names another folder, for
@@ -1387,6 +1579,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shift_click_takes_every_row_between_the_two_clicks() {
+        let list = ["a", "b", "c", "d"];
+        assert_eq!(span(&list, Some("b"), "d"), ["b", "c", "d"]);
+        assert_eq!(span(&list, Some("d"), "b"), ["b", "c", "d"]);
+        assert_eq!(span(&list, Some("c"), "c"), ["c"]);
+        // No earlier click, or one that search has since hidden: only the row clicked.
+        assert_eq!(span(&list, None, "c"), ["c"]);
+        assert_eq!(span(&list, Some("gone"), "a"), ["a"]);
+    }
 
     #[test]
     fn a_field_takes_text_and_backspace_and_nothing_else() {

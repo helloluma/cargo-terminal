@@ -154,6 +154,34 @@ pub fn rename(session_file: &Path, title: &str) -> std::io::Result<()> {
 // Code keeps outside the projects folder (file history, to-dos) stays; handle both if
 // deleting ever becomes more than tidying up.
 pub fn trash(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
+    trash_all(projects_dir, &[session_file]).pop().map_or(Ok(()), Err)
+}
+
+/// The same for several sessions in one go. Returns a line for each one that stayed.
+pub fn trash_all(projects_dir: &Path, session_files: &[&Path]) -> Vec<String> {
+    let mut stayed = Vec::new();
+    let mut going = Vec::new();
+    for file in session_files {
+        match may_go(projects_dir, file) {
+            Ok(()) => {
+                going.push(file.to_path_buf());
+                going.extend(Some(file.with_extension("")).filter(|side_files| side_files.is_dir()));
+            }
+            Err(why) => stayed.push(why),
+        }
+    }
+    if !going.is_empty() {
+        let moved = std::process::Command::new("/usr/bin/trash").arg("-s").args(&going).status();
+        if !moved.is_ok_and(|status| status.success()) {
+            // It stops at the first one it cannot move: count the files still here.
+            let left = going.iter().filter(|path| path.extension().is_some() && path.exists());
+            stayed.extend(left.map(|_| "Could not move that session to the Trash.".to_owned()));
+        }
+    }
+    stayed
+}
+
+fn may_go(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
     let saved = session_file.parent().and_then(Path::parent) == Some(projects_dir)
         && session_file.extension().is_some_and(|ext| ext == "jsonl");
     let age = session_file.metadata().and_then(|meta| meta.modified()).ok().filter(|_| saved);
@@ -164,16 +192,7 @@ pub fn trash(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
         // Claude Code keeps writing to a session it has open; moving it would split it.
         return Err("That session was in use a moment ago, so it stays.".to_owned());
     }
-    let side_files = session_file.with_extension("");
-    let moved = std::process::Command::new("/usr/bin/trash")
-        .arg("-s")
-        .arg(session_file)
-        .args(side_files.is_dir().then_some(&side_files))
-        .status();
-    match moved {
-        Ok(status) if status.success() => Ok(()),
-        _ => Err("Could not move that session to the Trash.".to_owned()),
-    }
+    Ok(())
 }
 
 /// Reads the JSON string that starts right after `mark`, without parsing the whole line
@@ -265,6 +284,9 @@ mod tests {
         assert!(trash(projects, &dir.join("notes.txt")).is_err());
         assert!(trash(&dir, &fresh).is_err());
         assert!(dir.join("notes.txt").exists() && fresh.exists());
+        // Several at once: each one that may not go is named, and nothing is moved.
+        assert_eq!(trash_all(projects, &[&fresh, &dir.join("notes.txt")]).len(), 2);
+        assert!(fresh.exists());
     }
 
     #[test]
