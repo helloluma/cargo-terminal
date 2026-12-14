@@ -6,7 +6,7 @@ A Mac terminal built around Claude Code. Free.
 
 ## The problem
 
-Ghostty is a great terminal. But to Ghostty, and to every other terminal, Claude Code is only text in a tab. Run a few sessions at once and you click through each tab to find the one that stopped to ask you something. Want an old session back? Go to the folder it ran in, then pick it from a list.
+Ghostty is a great terminal. It is built for any program, though, not for Claude Code. Run several sessions and what you want is one place that shows each one and whether it is working, done, or waiting on you, plus one list of every past session, wherever it ran. Today, getting an old session back means going to the folder it ran in and picking it from that folder's list.
 
 ## Why Cargo works better with Claude Code
 
@@ -23,7 +23,7 @@ It is also a plain terminal. New shell opens your login shell, and anything that
 
 ## How I use it
 
-It is the terminal I open every day to run Claude Code. It helps me do three things: keep several sessions going without checking each tab, see right away when one stops to ask me something, and get back to any older session by searching for it instead of remembering where it ran.
+It is the terminal I open every day to run Claude Code. It helps me do three things: keep several sessions going and see all of them in one place, see right away which one is waiting on me, and get back to any older session by searching for it instead of remembering where it ran.
 
 ## What it is built on
 
