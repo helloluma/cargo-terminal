@@ -4,9 +4,13 @@ A Mac terminal built around Claude Code. Free.
 
 ![Cargo with a Claude Code session waiting for an answer](docs/cargo.png)
 
-## Why it works better with Claude Code
+## The problem
 
-A normal terminal shows Claude Code as text in a tab and knows nothing else about it. Cargo listens to Claude Code while it runs, so the window itself can tell you what is going on.
+Ghostty is a great terminal. But to Ghostty, and to every other terminal, Claude Code is only text in a tab. Run a few sessions at once and you click through each tab to find the one that stopped to ask you something. Want an old session back? Go to the folder it ran in, then pick it from a list.
+
+## Why Cargo works better with Claude Code
+
+Cargo is built on Ghostty's engine, so the terminal itself is the same. The difference is that Cargo listens to Claude Code while it runs, so the window can tell you what is going on.
 
 - **You see every session at a glance.** Each open tab shows its state in the sidebar: Ready, Working, Needs you, or Done. The one waiting on you is the only thing in color.
 - **Every past session is one click away.** The sidebar lists every Claude Code session on your Mac, from every folder, newest first. Search by name or folder, click one, and it resumes in the folder it started in.
@@ -19,7 +23,7 @@ It is also a plain terminal. New shell opens your login shell, and anything that
 
 ## How I use it
 
-It is the terminal I open every day to run Claude Code. I start a few sessions, go do something else, and the sidebar tells me which one is waiting on me. To get back to older work I search the past sessions and reopen one.
+It is the terminal I open every day to run Claude Code. It helps me do three things: keep several sessions going without checking each tab, see right away when one stops to ask me something, and get back to any older session by searching for it instead of remembering where it ran.
 
 ## What it is built on
 
