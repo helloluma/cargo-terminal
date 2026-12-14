@@ -2,6 +2,8 @@
 
 A Mac terminal built around Claude Code. Free.
 
+![Cargo with a Claude Code session waiting for an answer](docs/cargo.png)
+
 ## Why it works better with Claude Code
 
 A normal terminal shows Claude Code as text in a tab and knows nothing else about it. Cargo listens to Claude Code while it runs, so the window itself can tell you what is going on.
