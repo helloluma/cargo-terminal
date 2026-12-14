@@ -1,0 +1,298 @@
+//! The session library: every Claude Code session saved on this Mac, newest first.
+//! Source: `~/.claude/projects/<folder>/<session id>.jsonl`, one JSON record per line.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionMeta {
+    pub id: String,
+    /// The session's file.
+    pub path: PathBuf,
+    /// The name the person gave it, or else the one Claude wrote.
+    pub title: String,
+    /// True when the title is a name the person gave.
+    pub named: bool,
+    /// The folder the session started in. Claude Code files the session under it, so a
+    /// resume has to run there.
+    pub cwd: PathBuf,
+    /// The folder it last worked in, which tells sessions apart better than where they began.
+    pub last_cwd: PathBuf,
+    pub modified: SystemTime,
+}
+
+const TAIL_BYTES: u64 = 512 * 1024;
+const TITLE_MARK: &str = "\"type\":\"ai-title\"";
+const NAME_MARK: &str = "\"type\":\"custom-title\"";
+/// A session written to this recently is taken to be open somewhere.
+const IN_USE: Duration = Duration::from_secs(120);
+const CWD_MARK: &str = "\"cwd\":\"";
+
+/// Scans every project folder. Session files are large (median 5 MB here), so run this off
+/// the UI thread.
+pub fn scan(projects_dir: &Path) -> Vec<SessionMeta> {
+    let mut sessions = Vec::new();
+    let Ok(folders) = std::fs::read_dir(projects_dir) else {
+        return sessions;
+    };
+    for folder in folders.flatten() {
+        let Ok(files) = std::fs::read_dir(folder.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_some_and(|ext| ext == "jsonl")
+                && let Some(meta) = read_meta(&path)
+            {
+                sessions.push(meta);
+            }
+        }
+    }
+    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
+    sessions
+}
+
+/// One session by id, for `terminal-beta --resume <id>`.
+pub fn find(projects_dir: &Path, id: &str) -> Option<SessionMeta> {
+    // The id becomes a file name: letters, digits and dashes only.
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    std::fs::read_dir(projects_dir)
+        .ok()?
+        .flatten()
+        .find_map(|folder| read_meta(&folder.path().join(format!("{id}.jsonl"))))
+}
+
+fn read_meta(path: &Path) -> Option<SessionMeta> {
+    let id = path.file_stem()?.to_str()?.to_owned();
+    let modified = path.metadata().ok()?.modified().ok()?;
+    let mut file = BufReader::new(File::open(path).ok()?);
+    let len = file.get_ref().metadata().ok()?.len();
+
+    // A session with no folder on record cannot be resumed in the right place.
+    let cwd = (&mut file)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| json_string_after(&line, CWD_MARK))
+        .map(PathBuf::from)?;
+
+    // The newest title and the last folder are nearly always in the last half megabyte.
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    // After a seek the first line is a fragment: skip it.
+    let lines = tail.lines().skip(usize::from(start > 0));
+    let (mut title, mut named, last_cwd) = last_title_and_cwd(lines);
+
+    // shortcut: a name pushed out of that half megabyte by work in another terminal gives
+    // way to Claude's title; a tab open here writes its name again, so read further back
+    // only if that shows up.
+    if start > 0 && title.is_none() {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        (title, named, _) = last_title_and_cwd(file.lines().map_while(Result::ok));
+    }
+
+    Some(SessionMeta {
+        id,
+        path: path.to_owned(),
+        title: title.unwrap_or_else(|| "Untitled session".to_owned()),
+        named,
+        last_cwd: last_cwd.unwrap_or_else(|| cwd.clone()),
+        cwd,
+        modified,
+    })
+}
+
+fn last_title_and_cwd<S: AsRef<str>>(
+    lines: impl Iterator<Item = S>,
+) -> (Option<String>, bool, Option<PathBuf>) {
+    let (mut name, mut title, mut cwd) = (None, None, None);
+    for line in lines {
+        let line = line.as_ref();
+        if line.contains(NAME_MARK) {
+            name = json_string_after(line, "\"customTitle\":\"").filter(|n| !n.is_empty()).or(name);
+        } else if line.contains(TITLE_MARK) {
+            title = json_string_after(line, "\"aiTitle\":\"").or(title);
+        } else {
+            cwd = json_string_after(line, CWD_MARK).map(PathBuf::from).or(cwd);
+        }
+    }
+    let named = name.is_some();
+    (name.or(title), named, cwd)
+}
+
+/// Gives a session a name, the way Claude Code records one itself (checked on 2.1.346), so
+/// the name also shows there.
+pub fn rename(session_file: &Path, title: &str) -> std::io::Result<()> {
+    let id = session_file.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+    let modified = session_file.metadata()?.modified()?;
+    let mut file = File::options().read(true).append(true).open(session_file)?;
+    // The record needs a line of its own, even after one that was cut short.
+    let mut last = [b'\n'];
+    if file.seek(SeekFrom::End(-1)).is_ok() {
+        file.read_exact(&mut last)?;
+    }
+    let record = format!(
+        "{}{{\"type\":\"custom-title\",\"customTitle\":{},\"sessionId\":{}}}\n",
+        if last[0] == b'\n' { "" } else { "\n" },
+        serde_json::Value::from(title),
+        serde_json::Value::from(id),
+    );
+    file.write_all(record.as_bytes())?;
+    // A new name is not new work: the session keeps its place in the list.
+    file.set_modified(modified)
+}
+
+/// Moves a session's file, and the folder of side files next to it, to the Trash. The
+/// error is a line for the person.
+// shortcut: a session open elsewhere but quiet for two minutes is not caught, and what Claude
+// Code keeps outside the projects folder (file history, to-dos) stays; handle both if
+// deleting ever becomes more than tidying up.
+pub fn trash(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
+    let saved = session_file.parent().and_then(Path::parent) == Some(projects_dir)
+        && session_file.extension().is_some_and(|ext| ext == "jsonl");
+    let age = session_file.metadata().and_then(|meta| meta.modified()).ok().filter(|_| saved);
+    let Some(age) = age.map(|modified| modified.elapsed().unwrap_or_default()) else {
+        return Err("That session is no longer on disk.".to_owned());
+    };
+    if age < IN_USE {
+        // Claude Code keeps writing to a session it has open; moving it would split it.
+        return Err("That session was in use a moment ago, so it stays.".to_owned());
+    }
+    let side_files = session_file.with_extension("");
+    let moved = std::process::Command::new("/usr/bin/trash")
+        .arg("-s")
+        .arg(session_file)
+        .args(side_files.is_dir().then_some(&side_files))
+        .status();
+    match moved {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err("Could not move that session to the Trash.".to_owned()),
+    }
+}
+
+/// Reads the JSON string that starts right after `mark`, without parsing the whole line
+/// (one line can be megabytes of tool output).
+fn json_string_after(line: &str, mark: &str) -> Option<String> {
+    let rest = &line[line.find(mark)? + mark.len()..];
+    let mut end = None;
+    let mut escaped = false;
+    for (index, byte) in rest.bytes().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => {
+                end = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    serde_json::from_str(&format!("\"{}\"", &rest[..end?])).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    
+    fn project_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("terminal-beta-test-{}-{name}", std::process::id()))
+            .join("-Users-someone");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn takes_the_newest_title_and_the_folder() {
+        let dir = project_dir("newest");
+        let mut file = File::create(dir.join("abc-123.jsonl")).unwrap();
+        writeln!(file, r#"{{"type":"user","cwd":"/Users/someone/My \"Site\"","message":{{}}}}"#).unwrap();
+        writeln!(file, r#"{{"type":"ai-title","aiTitle":"First title","sessionId":"abc-123"}}"#).unwrap();
+        writeln!(file, r#"{{"type":"ai-title","aiTitle":"Fix the café menu","sessionId":"abc-123"}}"#).unwrap();
+        writeln!(file, r#"{{"type":"assistant","message":{{"text":"mentions \"aiTitle\":\"not a title\""}}}}"#).unwrap();
+        writeln!(file, r#"{{"type":"user","cwd":"/Users/someone/elsewhere","message":{{}}}}"#).unwrap();
+
+        let sessions = scan(dir.parent().unwrap());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "abc-123");
+        assert_eq!(sessions[0].title, "Fix the café menu");
+        assert_eq!(sessions[0].cwd, PathBuf::from("/Users/someone/My \"Site\""));
+        assert_eq!(sessions[0].last_cwd, PathBuf::from("/Users/someone/elsewhere"));
+
+        assert_eq!(find(dir.parent().unwrap(), "abc-123"), Some(sessions[0].clone()));
+        assert_eq!(find(dir.parent().unwrap(), "../abc-123"), None);
+        assert_eq!(find(dir.parent().unwrap(), "missing"), None);
+    }
+
+    #[test]
+    fn a_given_name_wins_and_keeps_the_session_in_its_place() {
+        let dir = project_dir("named");
+        let path = dir.join("abc-123.jsonl");
+        // No newline at the end: the name still gets a line of its own.
+        std::fs::write(&path, "{\"type\":\"user\",\"cwd\":\"/work\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Claude's title\"}").unwrap();
+        let before = path.metadata().unwrap().modified().unwrap() - Duration::from_secs(3_600);
+        File::options().append(true).open(&path).unwrap().set_modified(before).unwrap();
+
+        rename(&path, "My \"own\" name").unwrap();
+        let session = find(dir.parent().unwrap(), "abc-123").unwrap();
+        assert_eq!(session.title, "My \"own\" name");
+        assert_eq!(session.modified, before);
+        assert!(session.named);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("\n{\"type\":\"custom-title\",\"customTitle\":\"My \\\"own\\\" name\",\"sessionId\":\"abc-123\"}\n"), "{text}");
+
+        // A later title from Claude does not replace the person's name.
+        File::options().append(true).open(&path).unwrap().write_all(b"{\"type\":\"ai-title\",\"aiTitle\":\"Newer\"}\n").unwrap();
+        assert_eq!(find(dir.parent().unwrap(), "abc-123").unwrap().title, "My \"own\" name");
+    }
+
+    #[test]
+    fn only_a_saved_session_that_is_not_in_use_goes_to_the_trash() {
+        let dir = project_dir("trash");
+        let fresh = dir.join("fresh.jsonl");
+        std::fs::write(&fresh, "{}\n").unwrap();
+        let projects = dir.parent().unwrap();
+        assert!(trash(projects, &fresh).unwrap_err().contains("in use"));
+        assert!(fresh.exists());
+        // Not a session file, and not inside the projects folder.
+        std::fs::write(dir.join("notes.txt"), "keep").unwrap();
+        assert!(trash(projects, &dir.join("notes.txt")).is_err());
+        assert!(trash(&dir, &fresh).is_err());
+        assert!(dir.join("notes.txt").exists() && fresh.exists());
+    }
+
+    #[test]
+    fn finds_a_title_that_sits_before_the_tail() {
+        let dir = project_dir("big");
+        let mut file = File::create(dir.join("big-1.jsonl")).unwrap();
+        writeln!(file, r#"{{"type":"user","cwd":"/work"}}"#).unwrap();
+        writeln!(file, r#"{{"type":"ai-title","aiTitle":"Early title"}}"#).unwrap();
+        let filler = format!(r#"{{"type":"assistant","text":"{}"}}"#, "x".repeat(4096));
+        for _ in 0..200 {
+            writeln!(file, "{filler}").unwrap();
+        }
+
+        let sessions = scan(dir.parent().unwrap());
+        assert_eq!(sessions[0].title, "Early title");
+        assert_eq!(sessions[0].cwd, PathBuf::from("/work"));
+        assert_eq!(sessions[0].last_cwd, PathBuf::from("/work"));
+    }
+
+    #[test]
+    fn a_session_with_no_title_is_untitled_and_one_with_no_folder_is_left_out() {
+        let dir = project_dir("partial");
+        std::fs::write(dir.join("no-title.jsonl"), "{\"type\":\"user\",\"cwd\":\"/work\"}\n").unwrap();
+        std::fs::write(dir.join("no-cwd.jsonl"), "{\"type\":\"mode\"}\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a session").unwrap();
+
+        let sessions = scan(dir.parent().unwrap());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "Untitled session");
+    }
+}
