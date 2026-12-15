@@ -1,0 +1,586 @@
+// listen: Cargo's recorder. Apple's on-device speech engine (SpeechAnalyzer) turns audio into text.
+//   listen           records the default microphone until Control-C (Cargo's mic button sends it), or
+//                    until whatever started it goes away, then saves ~/Desktop/Recordings/<date time>.m4a
+//                    and .txt (the text is written as it is heard). Each line printed is also what
+//                    Cargo shows under the button, so they stay short.
+//   listen FILE...   writes FILE.txt beside each audio file, such as a phone recording
+//   listen --inputs  lists every input the Mac can record from, for Cargo's Settings
+//   listen --meter   writes what the input hears to LISTEN_LEVEL ten times a second, recording nothing
+//   (LISTEN_DEVICE and LISTEN_CHANNEL, set by Cargo, pick the device and its input; the Mac's default otherwise)
+// When more than one voice is heard, each saved line says who: `[0:09] Speaker 2: ...` (FluidAudio,
+// on this Mac; Apple's speech framework cannot tell voices apart).
+import AVFoundation
+import CoreAudio
+import FluidAudio
+import Speech
+
+setvbuf(stdout, nil, _IOLBF, 0)
+
+/// `[m:ss]`, or `[h:mm:ss]` past an hour.
+func clock(_ seconds: Double) -> String {
+    let s = max(0, Int(seconds))
+    return s >= 3600 ? String(format: "[%d:%02d:%02d]", s / 3600, s / 60 % 60, s % 60)
+                     : String(format: "[%d:%02d]", s / 60, s % 60)
+}
+
+/// Turns any PCM buffer into one format, keeping its converter between calls. One caller thread at a time.
+final class Resampler {
+    let target: AVAudioFormat
+    private var converter: AVAudioConverter?
+
+    init(to target: AVAudioFormat) { self.target = target }
+
+    func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        if buffer.format == target { return buffer }
+        if converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: target) }
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * target.sampleRate / buffer.format.sampleRate) + 64
+        guard let converter, let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+        var given = false
+        var error: NSError?
+        converter.convert(to: out, error: &error) { _, status in
+            if given { status.pointee = .noDataNow; return nil }
+            given = true
+            status.pointee = .haveData
+            return buffer
+        }
+        return error == nil && out.frameLength > 0 ? out : nil
+    }
+}
+
+/// A phrase and where it sits in the audio.
+struct Phrase {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+final class Transcriber {
+    /// Every phrase heard, complete once `finish` returns.
+    private(set) var phrases: [Phrase] = []
+    private var continuation: AsyncStream<AnalyzerInput>.Continuation?
+    private var analyzer: SpeechAnalyzer?
+    private var resampler: Resampler?
+    private var reading: Task<Void, Never>?
+
+    /// `onLine` gets each finished phrase, stamped with where it starts in the audio. `onDraft`, for the mic,
+    /// gets Apple's guess at the words still being said ("" once they are final), the way Voice Memos shows
+    /// them, and asks for fast results: a phrase lands about a second after it is said instead of 2 to 17,
+    /// as accurate as the default on a real hour-long meeting (both timed 12/15/2026). Files keep the default.
+    func start(onDraft: ((String) -> Void)? = nil, onLine: @escaping (String) -> Void) async throws {
+        let english = Locale(identifier: "en-US")
+        let preset = SpeechTranscriber.Preset.transcription
+        let module = SpeechTranscriber(locale: await SpeechTranscriber.supportedLocale(equivalentTo: english) ?? english,
+                                       transcriptionOptions: preset.transcriptionOptions,
+                                       reportingOptions: preset.reportingOptions.union(onDraft == nil ? [] : [.fastResults, .volatileResults]),
+                                       attributeOptions: preset.attributeOptions)
+        if await AssetInventory.status(forModules: [module]) < .installed,
+           let install = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+            print("Getting Apple's English speech model (one time)...")
+            try await install.downloadAndInstall()
+        }
+        resampler = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]).map(Resampler.init)
+        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        self.continuation = continuation
+        let analyzer = SpeechAnalyzer(modules: [module])
+        self.analyzer = analyzer
+        reading = Task {
+            do {
+                for try await result in module.results {
+                    let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard result.isFinal else { onDraft?(text); continue }
+                    if !text.isEmpty {
+                        phrases.append(Phrase(start: result.range.start.seconds, end: result.range.end.seconds, text: text))
+                        onLine("\(clock(result.range.start.seconds)) \(text)")
+                    }
+                    onDraft?("")
+                }
+            } catch { print("Speech stopped: \(error.localizedDescription)") }
+        }
+        try await analyzer.start(inputSequence: stream)
+    }
+
+    /// Any PCM buffer in; converted to the format the speech model wants. One caller thread at a time.
+    func feed(_ buffer: AVAudioPCMBuffer) {
+        if let out = resampler?.convert(buffer) { continuation?.yield(AnalyzerInput(buffer: out)) }
+    }
+
+    /// Waits until every phrase has been handed to `onLine`.
+    func finish() async {
+        continuation?.finish()
+        try? await analyzer?.finalizeAndFinishThroughEndOfInput()
+        await reading?.value
+    }
+}
+
+/// Runs `work` with stdout and stderr sent nowhere: FluidAudio prints timing notes ("[Profiling] ...")
+/// that Cargo's panel would show as phrases.
+func quietly<T>(_ work: () async throws -> T) async rethrows -> T {
+    fflush(stdout)
+    fflush(stderr)
+    let (out, err, null) = (dup(1), dup(2), open("/dev/null", O_WRONLY))
+    dup2(null, 1)
+    dup2(null, 2)
+    close(null)
+    defer {
+        fflush(stdout)
+        fflush(stderr)
+        dup2(out, 1)
+        dup2(err, 2)
+        close(out)
+        close(err)
+    }
+    return try await work()
+}
+
+/// The phrases as saved lines, each with the voice heard most while it was said, or nil when only one
+/// voice was heard or the voices could not be told apart (the lines without names stand then).
+func withSpeakers(_ phrases: [Phrase], audio: URL) async -> [String]? {
+    guard !phrases.isEmpty else { return nil }
+    print("Telling the voices apart...")
+    do {
+        // shortcut: the whole recording is held as 16 kHz samples (about 230 MB an hour); move to
+        // process(audioSource:) if meetings run past a few hours.
+        let turns = try await quietly {
+            let diarizer = OfflineDiarizerManager(config: OfflineDiarizerConfig())
+            try await diarizer.prepareModels() // 21 MB, fetched once, then kept on this Mac
+            return try await diarizer.process(audio: try AudioConverter().resampleAudioFile(path: audio.path)).segments
+        }
+        // Each phrase gets the voice heard most while it was said. A phrase no voice overlaps stays
+        // unnamed: guessing the nearest one put one person's line under the other speaker's name
+        // (tried 12/15/2026).
+        let voices: [String?] = phrases.map { phrase in
+            var best: (id: String, overlap: Double)?
+            for turn in turns {
+                let overlap = min(phrase.end, Double(turn.endTimeSeconds)) - max(phrase.start, Double(turn.startTimeSeconds))
+                if overlap > (best?.overlap ?? 0) { best = (turn.speakerId, overlap) }
+            }
+            return best?.id
+        }
+        // Counted and numbered by who is heard saying something, so a cough is never Speaker 1.
+        var number: [String: Int] = [:]
+        for voice in voices.compactMap({ $0 }) where number[voice] == nil { number[voice] = number.count + 1 }
+        guard number.count > 1 else { return nil }
+        return zip(phrases, voices).map { phrase, voice in
+            let who = voice.flatMap { number[$0] }.map { "Speaker \($0): " } ?? ""
+            return "\(clock(phrase.start)) \(who)\(phrase.text)"
+        }
+    } catch {
+        print("Could not tell the voices apart (\(error.localizedDescription)), so the lines have no names.")
+        return nil
+    }
+}
+
+func transcribe(files: [String]) async -> Int32 {
+    var failed: Int32 = 0
+    for path in files {
+        let url = URL(fileURLWithPath: path)
+        let out = url.deletingPathExtension().appendingPathExtension("txt")
+        var lines: [String] = []
+        do {
+            let file = try AVAudioFile(forReading: url)
+            print("\(url.lastPathComponent), \(clock(Double(file.length) / file.fileFormat.sampleRate)) long")
+            let transcriber = Transcriber()
+            try await transcriber.start { line in lines.append(line); print(line) }
+            while file.framePosition < file.length, // reading past the end throws
+                  let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16384) {
+                try file.read(into: buffer)
+                transcriber.feed(buffer)
+            }
+            await transcriber.finish()
+            if let named = await withSpeakers(transcriber.phrases, audio: url) { lines = named }
+            try (lines.joined(separator: "\n") + "\n").write(to: out, atomically: true, encoding: .utf8)
+            print("Saved \(out.path)\n")
+        } catch {
+            failed = 1
+            print("Could not read \(path): not found, or not audio this Mac can open.\n")
+        }
+    }
+    return failed
+}
+
+/// One property of an audio device (or of the whole Mac), or nil.
+func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ empty: T,
+                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                 element: UInt32 = kAudioObjectPropertyElementMain) -> T? {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+    var value = empty
+    var size = UInt32(MemoryLayout<T>.size)
+    return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : nil
+}
+
+func text(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+          scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, element: UInt32 = kAudioObjectPropertyElementMain) -> String? {
+    property(object, selector, nil as Unmanaged<CFString>?, scope: scope, element: element)?.map { $0.takeRetainedValue() as String }
+}
+
+struct InputDevice {
+    let id: AudioObjectID
+    let uid: String
+    let name: String
+    /// Each input's own name ("A MIC/LINE/HIZ 1"), or "Input 3" where the device gives none.
+    let inputs: [String]
+}
+
+/// Every device the Mac can record from, in the order the Mac lists them.
+func inputDevices() -> [InputDevice] {
+    let mac = AudioObjectID(kAudioObjectSystemObject)
+    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(mac, &address, 0, nil, &size) == noErr else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(mac, &address, 0, nil, &size, &ids) == noErr else { return [] }
+    return ids.compactMap { id in
+        var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                                                 mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        var bytes: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes) == noErr, bytes > 0 else { return nil }
+        let list = UnsafeMutableRawPointer.allocate(byteCount: Int(bytes), alignment: 16)
+        defer { list.deallocate() }
+        guard AudioObjectGetPropertyData(id, &streams, 0, nil, &bytes, list) == noErr else { return nil }
+        let count = UnsafeMutableAudioBufferListPointer(list.assumingMemoryBound(to: AudioBufferList.self))
+            .reduce(0) { $0 + Int($1.mNumberChannels) }
+        guard count > 0, let uid = text(id, kAudioDevicePropertyDeviceUID) else { return nil }
+        let inputs = (1...count).map { n in
+            let own = text(id, kAudioObjectPropertyElementName, scope: kAudioDevicePropertyScopeInput, element: UInt32(n)) ?? ""
+            return own.trimmingCharacters(in: .whitespaces).isEmpty ? "Input \(n)" : own
+        }
+        return InputDevice(id: id, uid: uid, name: text(id, kAudioObjectPropertyName) ?? uid, inputs: inputs)
+    }
+}
+
+/// `listen --inputs`: one line per input, tab-separated: device id, input number (from 1), device name,
+/// input name, then `default` on the first input of the Mac's default device.
+func listInputs() -> Int32 {
+    let preferred = property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, AudioObjectID(0))
+    for device in inputDevices() {
+        for (index, input) in device.inputs.enumerated() {
+            let clean = { (s: String) in s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }
+            print([device.uid, String(index + 1), clean(device.name), clean(input),
+                   device.id == preferred && index == 0 ? "default" : ""].joined(separator: "\t"))
+        }
+    }
+    return 0
+}
+
+/// Points the recorder at the device with this id, or at the Mac's default input when it is not
+/// connected or would not take it (false then): once a device is set, the unit no longer follows the default.
+func use(_ uid: String, for input: AVAudioInputNode) -> Bool {
+    if let id = inputDevices().first(where: { $0.uid == uid })?.id, point(input, at: id) { return true }
+    if let preferred = property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, AudioObjectID(0)) {
+        _ = point(input, at: preferred)
+    }
+    return false
+}
+
+/// Sets the unit's device only when it differs: setting it reconfigures the engine, which would
+/// post another configuration change.
+func point(_ input: AVAudioInputNode, at id: AudioObjectID) -> Bool {
+    guard let au = input.audioUnit else { return false }
+    if current(input) == id { return true }
+    var id = id
+    AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id,
+                         UInt32(MemoryLayout<AudioObjectID>.size))
+    return current(input) == id
+}
+
+func current(_ input: AVAudioInputNode) -> AudioObjectID? {
+    guard let au = input.audioUnit else { return nil }
+    var id = AudioObjectID(0)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    return AudioUnitGetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, &size) == noErr ? id : nil
+}
+
+/// Narrows the input to one channel (from 1; the first when the device has fewer), mono: a fresh engine
+/// on the 42-channel studio interface otherwise records silence (the same fix as Cue's recorder).
+func oneChannel(_ input: AVAudioInputNode, _ channel: Int) {
+    guard let au = input.audioUnit, input.auAudioUnit.outputBusses.count > 1 else { return }
+    var hardware = AudioStreamBasicDescription()
+    var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    guard AudioUnitGetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardware, &size) == noErr,
+          hardware.mSampleRate > 0,
+          let mono = AVAudioFormat(standardFormatWithSampleRate: hardware.mSampleRate, channels: 1),
+          (try? input.auAudioUnit.outputBusses[1].setFormat(mono)) != nil else { return }
+    var map: [Int32] = [Int32(channel <= Int(hardware.mChannelsPerFrame) ? channel - 1 : 0)]
+    AudioUnitSetProperty(au, kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Output, 1, &map, UInt32(MemoryLayout<Int32>.size))
+}
+
+/// What it records from, in words: "A MIC/LINE/HIZ 1 on Universal Audio Thunderbolt", or the device's
+/// name alone when it has one input.
+func describe(_ input: AVAudioInputNode, _ channel: Int) -> String {
+    guard let id = current(input), let device = inputDevices().first(where: { $0.id == id }) else { return "the microphone" }
+    guard device.inputs.count > 1 else { return device.name }
+    return "\(device.inputs[channel <= device.inputs.count ? channel - 1 : 0]) on \(device.name)"
+}
+
+/// A peak as Cargo's bars show it: -50 dB to 0 dB as 0 to 1.
+func meterLevel(_ peak: Float) -> Float { min(max((20 * log10(max(peak, 0.00001)) + 50) / 50, 0), 1) }
+
+/// `listen --meter`: the test in Cargo's Settings. Listens to the picked input (LISTEN_DEVICE,
+/// LISTEN_CHANNEL) and writes its level to LISTEN_LEVEL until Cargo ends it or goes away. Keeps nothing.
+func meter() async {
+    let parent = getppid()
+    guard let path = ProcessInfo.processInfo.environment["LISTEN_LEVEL"],
+          await AVCaptureDevice.requestAccess(for: .audio) else { exit(1) }
+    let env = ProcessInfo.processInfo.environment
+    let engine = AVAudioEngine()
+    let input = engine.inputNode
+    let device = env["LISTEN_DEVICE"]
+    let wanted = env["LISTEN_CHANNEL"].flatMap(Int.init).map { max($0, 1) } ?? 1
+    var recent: Float = 0 // a stale read only moves a bar
+    /// Listens to the pick (the Mac's default when it is gone). Exits when nothing can be heard, so
+    /// Cargo says so rather than showing still bars.
+    func listen() {
+        input.removeTap(onBus: 0)
+        var channel = wanted
+        if let device, !use(device, for: input) { channel = 1 }
+        oneChannel(input, channel)
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { exit(1) }
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+            guard let source = buffer.floatChannelData?[0] else { return }
+            for i in 0..<Int(buffer.frameLength) { recent = max(recent, abs(source[i])) }
+        }
+        guard (try? engine.start()) != nil else { exit(1) }
+    }
+    listen()
+    // An unplug, a replug or a new default stops the engine: listen again.
+    keep.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
+                                                       queue: .main) { _ in listen() })
+    let bars = DispatchSource.makeTimerSource(queue: .main)
+    bars.schedule(deadline: .now(), repeating: 0.1)
+    bars.setEventHandler {
+        if getppid() != parent { exit(0) }
+        let level = meterLevel(recent)
+        recent = 0
+        try? String(format: "%.3f\n", level).write(toFile: path, atomically: true, encoding: .utf8)
+    }
+    bars.resume()
+    keep.append(bars)
+    keep.append(engine)
+}
+
+var keep: [Any] = [] // the engine, the signal watchers and the observer live until the process ends
+
+/// Makes `<name>.txt` only if nothing has that name yet, so two recordings never share files.
+func claim(_ name: String, in folder: URL) -> (URL, FileHandle)? {
+    for n in 1...99 {
+        let base = folder.appendingPathComponent(n == 1 ? name : "\(name) (\(n))")
+        let fd = open(base.appendingPathExtension("txt").path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        if fd >= 0 { return (base, FileHandle(fileDescriptor: fd, closeOnDealloc: true)) }
+        if errno != EEXIST { return nil }
+    }
+    return nil
+}
+
+func record() async {
+    // Taken before anything slow: a Cargo that quits during the permission ask or the model download still counts.
+    let parent = getppid()
+    guard await AVCaptureDevice.requestAccess(for: .audio) else {
+        print("Cargo may not use the microphone: turn it on in System Settings > Privacy & Security > Microphone.")
+        exit(1)
+    }
+    if getppid() != parent { exit(0) } // gone while the permission was asked: nothing recorded yet
+    let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/Recordings")
+    let stamp = DateFormatter()
+    stamp.dateFormat = "yyyy-MM-dd h.mm.ss a"
+    guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil,
+          let (base, text) = claim(stamp.string(from: Date()), in: folder) else {
+        print("Could not make a file in \(folder.path).")
+        exit(1)
+    }
+    let audioURL = base.appendingPathExtension("m4a")
+    let textURL = base.appendingPathExtension("txt")
+
+    let engine = AVAudioEngine()
+    let input = engine.inputNode
+    // The input picked in Cargo, kept to channel 1 of the Mac's default when there is none or it is gone.
+    let env = ProcessInfo.processInfo.environment
+    let device = env["LISTEN_DEVICE"]
+    let wanted = env["LISTEN_CHANNEL"].flatMap(Int.init).map { max($0, 1) } ?? 1
+    var channel = wanted
+    if let device, !use(device, for: input) {
+        print("The input picked in Cargo is not connected, so this records from the Mac's default.")
+        channel = 1
+    }
+    oneChannel(input, channel)
+    let rate = input.outputFormat(forBus: 0).sampleRate
+    guard rate > 0 else {
+        print("No microphone found.")
+        exit(1)
+    }
+    let audio: AVAudioFile
+    do {
+        // AAC writes nothing above 48 kHz, and a studio interface can run at 96 or 192.
+        audio = try AVAudioFile(forWriting: audioURL,
+                                settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: min(rate, 48000),
+                                           AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000],
+                                commonFormat: .pcmFormatFloat32, interleaved: false)
+    } catch {
+        print("Could not make \(audioURL.path): \(error.localizedDescription)")
+        exit(1)
+    }
+    let toFile = Resampler(to: audio.processingFormat)
+
+    let transcriber = Transcriber()
+    do {
+        // Each phrase goes to the file as it is heard, so a closed tab keeps everything said so far.
+        // Cargo shows the draft under the finished lines; it is a scratch file, never part of the recording.
+        let draft = ProcessInfo.processInfo.environment["LISTEN_DRAFT"]
+        try await transcriber.start(onDraft: { words in
+            if let draft { try? words.write(toFile: draft, atomically: true, encoding: .utf8) }
+        }) { line in
+            print(line)
+            text.write(Data((line + "\n").utf8))
+        }
+    } catch {
+        print("Apple's speech engine did not start: \(error.localizedDescription)")
+        exit(1)
+    }
+
+    // Every write and the close go through one queue, so stopping never closes the file mid-write.
+    let writer = DispatchQueue(label: "listen.writer")
+    var closed = false // read and written on `writer` only
+    var frames = 0.0
+    var loudest: Float = 0
+    var recent: Float = 0 // loudest since Cargo's bars were last told; a stale read only moves a bar
+    var warned = false
+    let name = { describe(input, channel) }
+    /// Listens to whatever the input is now. False when it has nothing to give.
+    func tap() -> Bool {
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0,
+              let mono = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 1) else { return false }
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+            // Channel 1 only: the same channel whether the input hands over 1, 2 or 42.
+            guard let source = buffer.floatChannelData?[0],
+                  let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength) else { return }
+            out.frameLength = buffer.frameLength
+            memcpy(out.floatChannelData![0], source, Int(buffer.frameLength) * MemoryLayout<Float>.size)
+            // A silent input would cost a whole meeting: say so once, early.
+            frames += Double(buffer.frameLength)
+            var peak: Float = 0
+            for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(source[i])) }
+            (loudest, recent) = (max(loudest, peak), max(recent, peak))
+            if !warned, frames > mono.sampleRate * 8, loudest < 0.003 {
+                warned = true
+                print("Nothing heard yet from \(name()). Check the mic and its gain.")
+            }
+            writer.async {
+                guard !closed else { return }
+                if let converted = toFile.convert(out) { try? audio.write(from: converted) }
+                transcriber.feed(out)
+            }
+        }
+        return true
+    }
+    guard tap(), (try? engine.start()) != nil else {
+        print("The microphone did not start.")
+        exit(1)
+    }
+    // What the mic hears, 0 to 1, ten times a second, for the bars beside Stop in Cargo.
+    if let path = ProcessInfo.processInfo.environment["LISTEN_LEVEL"] {
+        let bars = DispatchSource.makeTimerSource(queue: .main)
+        bars.schedule(deadline: .now(), repeating: 0.1)
+        bars.setEventHandler {
+            let level = meterLevel(recent)
+            recent = 0
+            try? String(format: "%.3f\n", level).write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        bars.resume()
+        keep.append(bars)
+    }
+    print("Recording from \(name())." + (isatty(1) != 0 ? " Press Control-C to stop and save.\n" : ""))
+
+    var stopping = false
+    let stop = { (why: String) in
+        guard !stopping else { return }
+        stopping = true
+        input.removeTap(onBus: 0)
+        engine.stop()
+        print("\n\(why) Finishing the text...")
+        writer.async {
+            closed = true
+            audio.close()
+            Task {
+                await transcriber.finish()
+                try? text.close()
+                // Written whole and swapped in, so a failure leaves the lines heard live.
+                if let named = await withSpeakers(transcriber.phrases, audio: audioURL) {
+                    try? (named.joined(separator: "\n") + "\n").write(to: textURL, atomically: true, encoding: .utf8)
+                }
+                let home = FileManager.default.homeDirectoryForCurrentUser.path
+                print("Saved to \(textURL.path.replacingOccurrences(of: home, with: "~")), audio beside it.")
+                exit(0)
+            }
+        }
+    }
+    signal(SIGPIPE, SIG_IGN)
+    // Control-C, a closed tab and a quit all save the recording.
+    for number in [SIGINT, SIGHUP, SIGTERM] {
+        signal(number, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+        source.setEventHandler { stop("Stopped.") }
+        source.resume()
+        keep.append(source)
+    }
+    // Started by Cargo: if it quits or crashes, save rather than record on with no button to stop it.
+    let watch = DispatchSource.makeTimerSource(queue: .main)
+    watch.schedule(deadline: .now() + 1, repeating: 1)
+    watch.setEventHandler { if getppid() != parent { stop("Cargo closed.") } }
+    watch.resume()
+    keep.append(watch)
+    // A mic unplugged or headphones connecting stops the engine: carry on from the new input, or save and say so.
+    keep.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
+                                                       queue: .main) { _ in
+        guard !stopping else { return }
+        input.removeTap(onBus: 0)
+        // A device that went away leaves the Mac's default, input 1; once back, it is taken with its input.
+        if let device { channel = use(device, for: input) ? wanted : 1 }
+        oneChannel(input, channel)
+        if tap(), (try? engine.start()) != nil {
+            print("\nThe microphone changed. Still recording, now from \(name()).\n")
+        } else {
+            stop("The microphone went away, so recording stopped.")
+        }
+    })
+    keep.append(engine)
+}
+
+/// `listen --selftest`: two recordings in one second get two names; 192 kHz input lands in a 48 kHz file.
+func selftest() -> Int32 {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("listen-selftest-\(getpid())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let first = claim("same second", in: folder)?.0.lastPathComponent
+    let second = claim("same second", in: folder)?.0.lastPathComponent
+    print("names: \(first ?? "none"), \(second ?? "none")")
+    var frames: AVAudioFramePosition = -1
+    let url = folder.appendingPathComponent("rate.m4a")
+    if let audio = try? AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000.0,
+                                                                AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000],
+                                    commonFormat: .pcmFormatFloat32, interleaved: false),
+       let high = AVAudioFormat(standardFormatWithSampleRate: 192000, channels: 1),
+       let tone = AVAudioPCMBuffer(pcmFormat: high, frameCapacity: 4096) {
+        let toFile = Resampler(to: audio.processingFormat)
+        tone.frameLength = 4096
+        for block in 0..<47 { // about one second, in tap-sized blocks
+            for i in 0..<4096 { tone.floatChannelData![0][i] = sin(Float(block * 4096 + i) * 0.02) * 0.3 }
+            if let out = toFile.convert(tone) { try? audio.write(from: out) }
+        }
+        audio.close()
+        frames = (try? AVAudioFile(forReading: url).length) ?? -1
+    }
+    print("192 kHz in, file holds \(frames) frames at 48 kHz")
+    let pass = first == "same second" && second == "same second (2)" && frames > 40000
+    print(pass ? "PASS" : "FAIL")
+    return pass ? 0 : 1
+}
+
+let files = Array(CommandLine.arguments.dropFirst())
+if files == ["--selftest"] { exit(selftest()) }
+if files == ["--inputs"] { exit(listInputs()) }
+Task {
+    if files == ["--meter"] { await meter() } else if files.isEmpty { await record() } else { exit(await transcribe(files: files)) }
+}
+dispatchMain()

@@ -3,16 +3,18 @@ mod sessions;
 mod theme;
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AssetSource, Bounds, ClickEvent, Context, Div,
-    ElementId, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, Keystroke, Menu,
-    MenuItem, MouseButton, Rgba, SharedString, Stateful, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowKind, WindowOptions, actions, div, linear_color_stop, linear_gradient, point,
-    prelude::*, pulsating_between, px, size, svg,
+    DragMoveEvent, ElementId, Entity, ExternalPaths, FileDropEvent, FocusHandle, FontWeight,
+    KeyBinding, KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+    Rgba, ScrollHandle, SharedString, Stateful, Subscription, Svg, TitlebarOptions, Window, WindowBounds, WindowKind,
+    WindowHandle, WindowOptions, actions, div, linear_color_stop, linear_gradient, point, prelude::*,
+    pulsating_between, px, size, svg,
 };
 use gpui_libghostty::{ClipboardOperation, TerminalConfiguration, TerminalOptions};
 use gpui_platform::application;
@@ -23,15 +25,46 @@ use theme::Tokens;
 
 gpui_libghostty::bind_gpui!(gpui);
 
-actions!(terminal_beta, [NewSession, NewShell, CloseTab, FindSession, ToggleSidebar, Quit]);
+actions!(terminal_beta, [NewSession, NewShell, Record, CloseTab, FindSession, ToggleSidebar, Quit]);
 
 const SIDEBAR_WIDTH: f32 = 272.0;
+/// The narrowest the terminal goes when the transcript panel is open (about 32 columns).
+const TERMINAL_MIN: f32 = 260.0;
 /// Height of the strip that holds the window buttons and the open tab's name.
 const TOP_STRIP: f32 = 44.0;
 
 enum Launch {
     Shell,
     Claude { resume: Option<SessionMeta>, args: Vec<String> },
+}
+
+/// `listen` (Apple's speech engine on this Mac, `listen/main.swift`) recording the microphone.
+struct Recorder {
+    child: std::process::Child,
+    /// Everything it prints: one line per phrase heard, then where it saved.
+    log: PathBuf,
+    /// Asked to stop and saving; the button is already back to rest.
+    stopping: bool,
+    /// The tab in front when it started: the transcript's path is typed there once it saves.
+    tab: Option<usize>,
+    /// For the time shown in the session's header, and the second it last showed.
+    started: std::time::Instant,
+    shown: u64,
+    /// Apple's guess at the words still being said (`<log>.draft`), shown dim under the lines.
+    draft: String,
+}
+
+/// One input the Mac can record from (`listen --inputs`): a device and one of its inputs.
+#[derive(Clone, Debug, PartialEq)]
+struct Input {
+    /// The device's own id, the same after a restart or a replug.
+    uid: String,
+    /// From 1.
+    channel: u32,
+    device: String,
+    name: String,
+    /// The first input of the Mac's default device: what records while nothing is picked.
+    default: bool,
 }
 
 struct Tab {
@@ -85,7 +118,24 @@ struct Root {
     held: bool,
     /// One line under the search field when something asked for could not be done.
     notice: Option<String>,
-    /// Set by TERMINAL_BETA_POSE=rename|trash|marks|hidden, to capture what otherwise
+    /// The microphone recording, running beside whatever tab is in front.
+    recorder: Option<Recorder>,
+    /// Earlier recordings still saving after a new one started: each one's path still goes to its session.
+    saving: Vec<Recorder>,
+    /// What the mic heard lately, 0 to 1, oldest first: the bars at the foot of the transcript.
+    levels: VecDeque<f32>,
+    /// Every line the recording wrote (which mic, each phrase, then where it saved), shown in a
+    /// panel right of the terminal. Open from the press until it is closed.
+    transcript: Option<Vec<String>>,
+    transcript_scroll: ScrollHandle,
+    /// The input menu under the cog beside Record, while it is open.
+    input_menu: Option<WindowHandle<InputMenu>>,
+    /// When it last closed on its own: the press on the cog that closed it must not open it again.
+    menu_closed: Option<Instant>,
+    /// Stopped recordings' saved text, each to be typed into the session it began in once that
+    /// session is in front and no field holds the keyboard.
+    pending_transcripts: Vec<(usize, PathBuf)>,
+    /// Set by TERMINAL_BETA_POSE=rename|trash|marks|hidden|menu, to capture what otherwise
     /// takes a pointer.
     pose: Option<String>,
     tabs: Vec<Tab>,
@@ -128,7 +178,21 @@ impl Root {
         let rename_focus = cx.focus_handle();
         let focus = cx.focus_handle();
 
+        let root = cx.weak_entity();
+        // Deferred: this runs inside whatever closed the window, which can be the main view itself.
+        let menu_gone = cx.on_window_closed(move |cx, id| {
+            let root = root.clone();
+            cx.defer(move |cx| {
+                let _ = root.update(cx, |this, cx| {
+                    if this.input_menu.is_some_and(|menu| menu.window_id() == id) {
+                        (this.input_menu, this.menu_closed) = (None, Some(Instant::now()));
+                        cx.notify();
+                    }
+                });
+            });
+        });
         let subscriptions = vec![
+            menu_gone,
             // A press on anything that is not a field lands on the window: the keyboard goes
             // on to the tab in front.
             cx.on_focus(&focus, window, |this, window, cx| this.focus_front(window, cx)),
@@ -136,6 +200,11 @@ impl Root {
             cx.on_blur(&rename_focus, window, |this, _, cx| {
                 this.rename = None;
                 cx.notify();
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.close_input_menu(cx);
+                }
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.set_dark(theme::is_dark(window.appearance()), cx);
@@ -156,6 +225,36 @@ impl Root {
             }
         })
         .detach();
+        // The bars move ten times a second while it records; the rest of the app keeps its pace.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this.update(cx, |this, cx| this.read_level(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if pose.as_deref() == Some("menu") {
+            // Opens the input menu, then closes it from inside the main view, the path a press
+            // elsewhere in Cargo takes.
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+                this.update_in(cx, |this, window, cx| this.toggle_input_menu(window, cx)).ok();
+                cx.background_executor().timer(Duration::from_millis(2500)).await;
+                let closed = this.update(cx, |this, cx| {
+                    let open = this.input_menu.is_some();
+                    this.close_input_menu(cx);
+                    open
+                });
+                eprintln!(
+                    "terminal-beta: {}",
+                    if closed.unwrap_or(false) { "the input menu opened and closed" } else { "the input menu did not open" }
+                );
+            })
+            .detach();
+        }
 
         let mut this = Self {
             focus,
@@ -168,6 +267,14 @@ impl Root {
             pick_ask: None,
             held: false,
             notice: None,
+            recorder: None,
+            saving: Vec::new(),
+            levels: VecDeque::from([0.; 7]),
+            transcript: None,
+            transcript_scroll: ScrollHandle::new(),
+            pending_transcripts: Vec::new(),
+            input_menu: None,
+            menu_closed: None,
             pose,
             tabs: Vec::new(),
             active: None,
@@ -349,6 +456,28 @@ impl Root {
             self.close(id, window, cx);
         }
 
+        // "cd " typed, then made-up paths let go over the terminal, by the events a real drag
+        // sends. A plain mouse-up ends it: the file-drop one brings the app to the front.
+        if self.pose.as_deref() == Some("drop") && self.library.is_some() {
+            self.pose = None;
+            let position = point(px(SIDEBAR_WIDTH + 200.), px(300.));
+            let made_up = ["/tmp/Made up folder (1)", "/tmp/notes.txt"].map(PathBuf::from);
+            let paths = ExternalPaths(made_up.into_iter().collect());
+            window.defer(cx, move |window, cx| {
+                for key in ["c", "d", "space"] {
+                    window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                }
+                let entered = FileDropEvent::Entered { position, paths };
+                window.dispatch_event(PlatformInput::FileDrop(entered), cx);
+                // Its own turn, as from the system: after what the drag entering queued.
+                window.defer(cx, move |window, cx| {
+                    let (button, modifiers) = (MouseButton::Left, Default::default());
+                    let up = MouseUpEvent { button, position, modifiers, click_count: 1 };
+                    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+                });
+            });
+        }
+
         let (mut changed, mut reread) = (false, false);
         for tab in &mut self.tabs {
             let Some(claude) = &mut tab.claude else {
@@ -394,6 +523,76 @@ impl Root {
                 eprintln!("terminal-beta: tab {} is {state:?}", tab.id);
                 tab.state = state;
                 changed = true;
+            }
+        }
+        if let Some(recorder) = &mut self.recorder {
+            let ended = !matches!(recorder.child.try_wait(), Ok(None));
+            let lines = log_lines(&recorder.log);
+            let draft = std::fs::read_to_string(recorder.log.with_extension("draft")).unwrap_or_default();
+            let draft_moved = draft != recorder.draft;
+            if draft_moved || !lines.is_empty() && Some(&lines) != self.transcript.as_ref() {
+                // Follows the newest line, unless the person has scrolled up to read.
+                let scroll = &self.transcript_scroll;
+                if -scroll.offset().y >= scroll.max_offset().y - px(8.) {
+                    scroll.scroll_to_bottom();
+                }
+                if !lines.is_empty() {
+                    self.transcript = Some(lines);
+                }
+                (recorder.draft, changed) = (draft, true);
+            }
+            // The header's clock moves once a second, not every tick.
+            let seconds = recorder.started.elapsed().as_secs();
+            if seconds != recorder.shown {
+                (recorder.shown, changed) = (seconds, true);
+            }
+            if ended {
+                let saved = self.transcript.as_deref().and_then(|lines| saved_transcript(lines, &self.home));
+                // The saved file names the speakers, which the live lines could not know yet.
+                if let (Some(path), Some(lines)) = (&saved, &mut self.transcript)
+                    && let Ok(text) = std::fs::read_to_string(path)
+                {
+                    // Phrase for phrase, so the recorder's own lines (which mic, a warning) stay put.
+                    let named: Vec<&str> = text.lines().filter(|line| is_phrase(line)).collect();
+                    if named.len() == lines.iter().filter(|line| is_phrase(line)).count() {
+                        let heard = lines.iter_mut().filter(|line| is_phrase(line));
+                        heard.zip(named).for_each(|(line, name)| *line = name.to_owned());
+                    }
+                }
+                // Stopped by his press: the session it began in gets the transcript. Ended on its
+                // own (no mic, or it went away): nothing is typed; the panel says where it saved.
+                if recorder.stopping
+                    && let Some(tab) = recorder.tab
+                    && let Some(path) = saved
+                {
+                    self.pending_transcripts.push((tab, path));
+                }
+                self.recorder = None;
+                cx.set_menus(menus(self.sidebar_open, false));
+                changed = true;
+            }
+        }
+        let (home, pending) = (&self.home, &mut self.pending_transcripts);
+        self.saving.retain_mut(|recorder| {
+            if matches!(recorder.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            if let Some(tab) = recorder.tab
+                && let Some(path) = saved_transcript(&log_lines(&recorder.log), home)
+            {
+                pending.push((tab, path));
+            }
+            false
+        });
+        let field = self.filter_focus.is_focused(window) || self.rename_focus.is_focused(window);
+        for (id, path) in std::mem::take(&mut self.pending_transcripts) {
+            match self.tabs.iter().find(|tab| tab.id == id) {
+                // That session's tab is gone: the file is still in ~/Desktop/Recordings.
+                None => {}
+                // As if the file were dropped on that session: its path waits at the prompt, no Return.
+                Some(tab) if self.active == Some(id) && !field => drop_paths(tab.terminal.clone(), &[path], window, cx),
+                // Waits until he is back in that session, so a tab never jumps under his typing.
+                Some(_) => self.pending_transcripts.push((id, path)),
             }
         }
         if !self.picked.is_empty() {
@@ -472,7 +671,8 @@ impl Root {
             .iter()
             .filter_map(|tab| tab.claude.as_ref()?.session_id.as_deref())
             .collect();
-        self.library
+        let mut sessions: Vec<&SessionMeta> = self
+            .library
             .iter()
             .flatten()
             .filter(|session| !open.contains(&session.id.as_str()))
@@ -481,7 +681,17 @@ impl Root {
                     || session.title.to_lowercase().contains(&filter)
                     || session.last_cwd.to_string_lossy().to_lowercase().contains(&filter)
             })
-            .collect()
+            .collect();
+        // Under the folder each last worked in, the folder with the newest session first and
+        // newest first inside it (Codex groups threads by folder). One order for the list and
+        // for Shift-picking, so a range is what he sees.
+        let mut rank: HashMap<&Path, usize> = HashMap::new();
+        for session in &sessions {
+            let next = rank.len();
+            rank.entry(session.last_cwd.as_path()).or_insert(next);
+        }
+        sessions.sort_by_key(|session| rank[session.last_cwd.as_path()]);
+        sessions
     }
 
     /// Puts the first past session in the state TERMINAL_BETA_POSE names, once.
@@ -738,13 +948,85 @@ impl Root {
         cx.notify();
     }
 
+    fn recording(&self) -> bool {
+        self.recorder.as_ref().is_some_and(|recorder| !recorder.stopping)
+    }
+
+    /// The mic button: starts a recording, or stops the one running (it saves on Control-C).
+    fn toggle_record(&mut self, cx: &mut Context<Self>) {
+        match &mut self.recorder {
+            Some(recorder) if !recorder.stopping => {
+                let pid = recorder.child.id().to_string();
+                let _ = std::process::Command::new("/bin/kill").args(["-INT", &pid]).status();
+                recorder.stopping = true;
+            }
+            // Saving can take a minute after a long meeting (naming the speakers), and the next call
+            // may already be starting: that one saves on its own while a new one begins.
+            Some(_) | None => {
+                self.saving.extend(self.recorder.take());
+                // One log each, so the one still saving keeps its own.
+                let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+                let log = self.run_dir.join(format!("record-{stamp}.log"));
+                let listen = listen_path();
+                let started = std::fs::File::create(&log).and_then(|out| {
+                    std::process::Command::new(listen)
+                        .env("LISTEN_LEVEL", log.with_extension("level"))
+                        .env("LISTEN_DRAFT", log.with_extension("draft"))
+                        .envs(read_input(&self.home).iter().flat_map(|(uid, channel, _)| {
+                            [("LISTEN_DEVICE", uid.clone()), ("LISTEN_CHANNEL", channel.to_string())]
+                        }))
+                        .stdin(std::process::Stdio::null())
+                        .stdout(out.try_clone()?)
+                        .stderr(out)
+                        .spawn()
+                });
+                match started {
+                    Ok(child) => {
+                        self.recorder = Some(Recorder {
+                            child,
+                            log,
+                            stopping: false,
+                            tab: self.active,
+                            started: std::time::Instant::now(),
+                            shown: 0,
+                            draft: String::new(),
+                        });
+                        self.transcript = Some(vec!["Starting the microphone".into()]);
+                    }
+                    Err(error) => {
+                        self.transcript = Some(vec![format!("Recording could not start: {error}")]);
+                    }
+                }
+            }
+        }
+        cx.set_menus(menus(self.sidebar_open, self.recording()));
+        cx.notify();
+    }
+
+    /// Takes the recorder's latest level (it rewrites `<log>.level` ten times a second).
+    fn read_level(&mut self, cx: &mut Context<Self>) {
+        let Some(recorder) = self.recorder.as_ref().filter(|r| !r.stopping) else { return };
+        let level = std::fs::read_to_string(recorder.log.with_extension("level"))
+            .ok()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .unwrap_or(0.);
+        // In twentieths, and nothing drawn when every bar would stay put (silence costs nothing).
+        let level = (level.clamp(0., 1.) * 20.).round() / 20.;
+        if self.levels.iter().all(|bar| *bar == level) {
+            return;
+        }
+        self.levels.pop_front();
+        self.levels.push_back(level);
+        cx.notify();
+    }
+
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         if !self.sidebar_open {
             // The fields go away with the sidebar: the keyboard goes back to the tab.
             self.focus_front(window, cx);
         }
-        cx.set_menus(menus(self.sidebar_open));
+        cx.set_menus(menus(self.sidebar_open, self.recording()));
         cx.notify();
     }
 
@@ -755,6 +1037,29 @@ impl Root {
             && self.tabs.iter().any(|tab| matches!(tab.state, TabState::NeedsYou(_)));
         mark("sidebar-toggle", "sidebar.svg", if waiting { t.accent_mark } else { t.text_secondary }, t)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_sidebar(window, cx)))
+    }
+
+    /// The mic: tinted at rest, red while recording; the same press starts and stops.
+    /// A mic: tinted at rest, red while recording; any mic's press stops a recording. At rest the
+    /// one beside the session records into it, the sidebar's opens a new session recording.
+    /// Opens a new session and records into it, or stops the recording running. Its shortcut is
+    /// not shown: Shift-Command-R records in the session in front.
+    fn record_row(&self, t: Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let on = self.recording();
+        // Red is a mark here, never text: as small text it would not clear 4.5:1.
+        let mic = svg().path("mic.svg").size(px(16.)).text_color(if on { t.record_fill } else { t.text_secondary });
+        nav_row("record-new", mic, if on { "Stop recording" } else { "Record in a new session" }, None, t).on_click(
+            cx.listener(|this, event: &ClickEvent, window, cx| {
+                // The second click of a double-click would stop what the first began.
+                if event.click_count() > 1 {
+                    return;
+                }
+                if !this.recording() {
+                    this.open(Launch::Claude { resume: None, args: Vec::new() }, window, cx);
+                }
+                this.toggle_record(cx);
+            }),
+        )
     }
 
     fn sidebar(&self, t: Tokens, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -787,54 +1092,40 @@ impl Root {
                     .child(drag_area().flex_1().h_full())
                     .child(self.sidebar_toggle(t, cx)),
             )
+            // Three quiet rows with their shortcuts, the way Codex and Conductor start everything.
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .pb(px(12.))
+                    .flex_col()
+                    .gap(px(1.))
+                    .px(px(8.))
+                    .pb(px(8.))
                     .child(
-                        div()
-                            .id("new-session")
-                            .flex_1()
-                            .h(px(36.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(t.text_primary)
-                            .text_color(t.bg_sidebar)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.9))
-                            .active(|style| style.opacity(0.75))
+                        nav_row("new-session", svg().path("claude.svg").size(px(16.)).text_color(t.claude_mark), "New session", Some("⌘N"), t)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open(Launch::Claude { resume: None, args: Vec::new() }, window, cx);
-                            }))
-                            .child("New session"),
+                            })),
                     )
                     .child(
-                        div()
-                            .id("new-shell")
-                            .flex_1()
-                            .h(px(36.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(t.fill_hover)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(t.fill_selected))
-                            .active(move |style| style.bg(t.fill_pressed))
+                        nav_row("new-shell", svg().path("terminal.svg").size(px(16.)).text_color(t.text_secondary), "New shell", Some("⌘T"), t)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open(Launch::Shell, window, cx);
-                            }))
-                            .child("New shell"),
-                    ),
+                            })),
+                    )
+                    .child(self.record_row(t, cx)),
             )
+            .child(self.filter_field(t, window, cx))
+            .when(!self.filter.is_empty(), |sidebar| {
+                sidebar.child(
+                    div()
+                        .px(px(20.))
+                        .pt(px(6.))
+                        .text_size(px(11.))
+                        .text_color(t.text_secondary)
+                        .child(format!("{} of {total}", past.len())),
+                )
+            })
+
             .when(!self.tabs.is_empty(), |sidebar| {
                 sidebar.child(section_label("Open", t)).child(
                     // Many open tabs scroll here, so the past sessions keep their room.
@@ -852,17 +1143,6 @@ impl Root {
                 )
             })
             .child(section_label("Past sessions", t))
-            .child(self.filter_field(t, window, cx))
-            .when(!self.filter.is_empty(), |sidebar| {
-                sidebar.child(
-                    div()
-                        .px(px(20.))
-                        .pt(px(6.))
-                        .text_size(px(11.))
-                        .text_color(t.text_secondary)
-                        .child(format!("{} of {total}", past.len())),
-                )
-            })
             .when_some(self.notice.clone(), |sidebar, notice| {
                 sidebar.child(
                     div()
@@ -897,11 +1177,19 @@ impl Root {
                                 .child(note),
                         )
                     })
-                    .children(
-                        past.into_iter()
-                            .enumerate()
-                            .map(|(index, session)| self.past_row(index, session, now, picked > 0, t, cx)),
-                    ),
+                    .children({
+                        let labels = folder_labels(&past, &self.home);
+                        let mut folder: Option<&Path> = None;
+                        let mut rows = Vec::new();
+                        for (index, session) in past.into_iter().enumerate() {
+                            if folder != Some(session.last_cwd.as_path()) {
+                                folder = Some(session.last_cwd.as_path());
+                                rows.push(folder_header(labels[session.last_cwd.as_path()].clone(), t));
+                            }
+                            rows.push(self.past_row(index, session, now, picked > 0, t, cx));
+                        }
+                        rows
+                    }),
             )
             .when(picked > 0, |sidebar| sidebar.child(self.pick_bar(picked, t, cx)))
     }
@@ -949,22 +1237,19 @@ impl Root {
                 )
                 .into_any_element();
         }
-        let place = format!(
-            "{} · {}",
-            display_path(&session.last_cwd, &self.home),
-            when(session.modified, now)
-        );
+        let age = when(session.modified, now);
         if picking {
             // Picking several: a click picks or drops the row, and the marks stay away.
             let picked = self.picked.contains(&session.id);
             return row(("past", index), t)
+                .pl(px(PAST_INDENT))
                 .when(picked, |row| row.bg(t.fill_selected))
                 .when(!picked, |row| row.hover(move |style| style.bg(t.fill_hover)))
                 .active(move |style| style.bg(t.fill_pressed))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.pick(&resume_id, event.modifiers().shift, cx);
                 }))
-                .child(row_text(session.title.clone(), FontWeight::NORMAL, place, t.text_secondary))
+                .child(row_line(session.title.clone(), FontWeight::NORMAL, if picked { String::new() } else { age }, t))
                 .when(picked, |row| {
                     row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary))
                 })
@@ -973,6 +1258,7 @@ impl Root {
         let group = SharedString::from(format!("past-{index}"));
         let posed = index == 0 && self.pose.as_deref() == Some("marks");
         row(("past", index), t)
+            .pl(px(PAST_INDENT))
             .group(group.clone())
             .relative()
             .when(posed, |row| row.bg(t.fill_hover))
@@ -987,7 +1273,7 @@ impl Root {
                     this.resume(&resume_id, window, cx);
                 }
             }))
-            .child(row_text(session.title.clone(), FontWeight::NORMAL, place, t.text_secondary))
+            .child(row_line(session.title.clone(), FontWeight::NORMAL, age, t))
             .child(row_marks(group, t.fill_hover, posed, t, [
                 mark(("rename-past", index), "rename.svg", t.text_secondary, t).on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
@@ -1032,13 +1318,15 @@ impl Root {
             return self.rename_row(("tab", id), t, cx);
         }
         let front = self.active == Some(id);
-        let place = display_path(&tab.cwd, &self.home);
-        let (line, line_color) = match &tab.state {
-            TabState::Shell => (place, t.text_secondary),
-            TabState::Ready => (format!("Ready · {place}"), t.text_secondary),
-            TabState::Working => (format!("Working · {place}"), t.text_secondary),
-            TabState::NeedsYou(ask) => (ask.clone(), t.accent_text),
-            TabState::Done => (format!("Done · {place}"), t.text_secondary),
+        // The folder's own name, which is what tells two tabs apart (the whole path is in the
+        // header of the tab in front).
+        let folder = folder_name(&tab.cwd, &self.home);
+        let (state, ask) = match &tab.state {
+            TabState::Shell => (folder, None),
+            TabState::Ready => (format!("Ready · {folder}"), None),
+            TabState::Working => (format!("Working · {folder}"), None),
+            TabState::NeedsYou(ask) => (format!("Waiting · {folder}"), Some(ask.clone())),
+            TabState::Done => (format!("Done · {folder}"), None),
         };
         // The quiet states stay quiet. Motion and color step in when Claude acts or waits.
         let dot = |size: f32| div().size(px(size)).rounded_full();
@@ -1077,7 +1365,21 @@ impl Root {
                 this.activate(id, window, cx);
             }))
             .child(div().w(px(8.)).flex_none().flex().justify_center().child(mark))
-            .child(row_text(tab.title.clone(), weight, line, line_color))
+            .child(
+                div().flex_1().min_w_0().flex().flex_col().child(row_line(tab.title.clone(), weight, state, t)).when_some(
+                    ask,
+                    |text, ask| {
+                        text.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.accent_text)
+                                .child(ask),
+                        )
+                    },
+                ),
+            )
             .child(row_marks(group, if held { rest } else { t.fill_hover }, posed, t, [
                 self::mark(("rename", id), "rename.svg", t.text_secondary, t).on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
@@ -1139,6 +1441,7 @@ impl Root {
                     .when_some(toggle, |strip, toggle| {
                         strip.child(drag_area().w(px(78.)).h_full().flex_none()).child(toggle)
                     })
+
                     .child(
                         drag_area()
                             .flex_1()
@@ -1165,11 +1468,124 @@ impl Root {
                                             .child(display_path(&tab.cwd, &self.home)),
                                     )
                             }),
-                    ),
+                    )
+                    // While it records, Stop and the clock are at the foot of the transcript.
+                    .when((front.is_some() || self.recorder.is_some()) && !self.recording(), |strip| {
+                        strip.child(self.record_pill(t, cx))
+                    })
+                    .when(front.is_some() || self.recorder.is_some(), |strip| strip.child(self.input_cog(t, cx))),
             )
-            .child(match front {
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.terminal_area(front, t, cx))
+                    .when_some(self.transcript_panel(t, cx), |row, panel| row.child(panel))
+            )
+    }
+
+    /// Record, in the session's header: records into the session in front. While the last recording
+    /// saves (the panel says so), a press starts the next.
+    /// Right of Record: which input recordings use. A press opens the input menu under it, with a
+    /// meter to test it. It sits beside the control it changes, since it is chosen so often.
+    fn input_cog(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        mark("input-menu", "settings.svg", t.text_secondary, t)
+            .mr(px(10.))
+            .when(self.input_menu.is_some(), |cog| cog.bg(t.fill_selected))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_input_menu(window, cx);
+                }),
+            )
+    }
+
+    fn close_input_menu(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.input_menu.take() {
+            let _ = menu.update(cx, |_, window, _| window.remove_window());
+            self.menu_closed = Some(Instant::now());
+            cx.notify();
+        }
+    }
+
+    fn toggle_input_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_menu.is_some() {
+            return self.close_input_menu(cx);
+        }
+        if self.menu_closed.is_some_and(|closed| closed.elapsed() < Duration::from_millis(400)) {
+            return; // this press is what closed it
+        }
+        // Its own small window, since nothing can be drawn over the terminal: right-aligned with the
+        // cog at the end of the top strip, just under it.
+        let size = size(px(340.), px(420.));
+        let frame = window.bounds();
+        let origin = point(frame.origin.x + frame.size.width - px(10.) - size.width, frame.origin.y + px(TOP_STRIP));
+        let (home, run_dir, forced_dark) = (self.home.clone(), self.run_dir.clone(), self.forced_dark);
+        let display_id = window.display(cx).map(|display| display.id());
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
+                // The bounds are on the main window's own screen.
+                display_id,
+                titlebar: None,
+                focus: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| InputMenu::new(home, run_dir, forced_dark, window, cx)),
+        );
+        cx.spawn(async move |this, cx| {
+            let opened = opened.await;
+            let _ = this.update(cx, |this, cx| {
+                match opened {
+                    // Escape or a switch to another app can close it before this lands.
+                    Ok(menu) if menu.update(cx, |_, _, _| ()).is_ok() => this.input_menu = Some(menu),
+                    Ok(_) => this.menu_closed = Some(Instant::now()),
+                    Err(error) => this.notice = Some(format!("The input menu did not open: {error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn record_pill(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("record-pill")
+            .flex_none()
+            .mr(px(4.))
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(t.fill_hover)
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .hover(move |style| style.bg(t.fill_selected))
+            .active(move |style| style.bg(t.fill_pressed))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                // The second click of a double-click would stop what the first began.
+                if event.click_count() == 1 {
+                    this.toggle_record(cx);
+                }
+            }))
+            .child(svg().path("mic.svg").size(px(14.)).text_color(t.text_secondary))
+            .child("Record")
+    }
+
+    fn terminal_area(&self, front: Option<&Tab>, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        match front {
                 Some(tab) => div()
                     .flex_1()
+                    .min_w(px(TERMINAL_MIN))
                     .min_h_0()
                     .px(px(12.))
                     .pb(px(12.))
@@ -1191,9 +1607,28 @@ impl Root {
                         };
                         cx.notify();
                     }))
-                    .child(tab.terminal.clone()),
+                    // A file drag sends no pointer event, and after a key press nothing counts
+                    // as under the pointer until one comes: "cd ", then a folder dragged in,
+                    // would land nowhere. The drag's own move is sent on as that event.
+                    .on_drag_move(|drag: &DragMoveEvent<ExternalPaths>, window, cx| {
+                        if window.last_input_was_keyboard() {
+                            let moved = PlatformInput::MouseMove(drag.event.clone());
+                            window.defer(cx, move |window, cx| {
+                                window.dispatch_event(moved, cx);
+                            });
+                        }
+                    })
+                    .on_drop({
+                        let terminal = tab.terminal.clone();
+                        move |dropped: &ExternalPaths, window, cx| {
+                            drop_paths(terminal.clone(), dropped.paths(), window, cx);
+                        }
+                    })
+                    .child(tab.terminal.clone())
+                    .into_any_element(),
                 None => div()
                     .flex_1()
+                    .min_w(px(TERMINAL_MIN))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1207,8 +1642,142 @@ impl Root {
                             .text_size(px(13.))
                             .text_color(t.text_secondary)
                             .child("Pick a past session on the left, or start a new one."),
-                    ),
-            })
+                    )
+                    .into_any_element(),
+        }
+    }
+
+    /// The recording's text, right of the terminal, whatever tab is in front.
+    fn transcript_panel(&self, t: Tokens, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let lines = self.transcript.as_ref()?;
+        let (recording, saving) = (self.recording(), self.recorder.is_some());
+        // The words not yet final, Voice Memos style; gone once it stops (the last ones turn final).
+        let draft = self.recorder.as_ref().filter(|r| !r.stopping && !r.draft.is_empty()).map(|r| &r.draft);
+        // shortcut: every line is laid out each frame (about 600 for an hour); move to a
+        // virtual list if long recordings make typing lag.
+        let mut last_speaker = None;
+        let rows = lines.iter().map(|line| match line.split_once("] ") {
+            Some((time, text)) if is_phrase(line) => div()
+                .flex()
+                .gap(px(8.))
+                .child(div().flex_none().text_size(px(11.)).pt(px(2.)).text_color(t.text_secondary).child(format!("{time}]")))
+                .child(match speaker(text) {
+                    // Named once per turn, the way meeting notes read.
+                    Some((who, said)) => div()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .when(last_speaker.replace(who) != Some(who), |row| {
+                            row.child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).child(who.to_owned()))
+                        })
+                        .child(said.to_owned()),
+                    None => div().min_w_0().text_size(px(13.)).child(text.to_owned()),
+                }),
+            _ => div().text_size(px(12.)).text_color(t.text_secondary).child(line.clone()),
+        });
+        Some(
+            div()
+                .w(px(320.))
+                .min_w(px(160.))
+                .flex_shrink(1.)
+                .mr(px(12.))
+                .mb(px(12.))
+                .rounded(px(8.))
+                .bg(t.bg_sidebar)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(40.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(14.))
+                        .pr(px(6.))
+                        .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Transcript"))
+                        .when(!recording, |header| {
+                            header.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(if saving { "Saving" } else { "Stopped" }),
+                            )
+                        })
+                        // Closed only once it has saved: a running recording stays in sight.
+                        .when(!saving, |header| {
+                            header.child(mark("close-transcript", "close.svg", t.text_secondary, t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.transcript = None;
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .id("transcript")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.transcript_scroll)
+                        .px(px(14.))
+                        .pb(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .children(rows)
+                        .when_some(draft, |list, draft| {
+                            list.child(div().text_size(px(13.)).text_color(t.text_secondary).child(draft.to_owned()))
+                        }),
+                )
+                .when(recording, |panel| panel.child(self.recording_foot(t, cx))),
+        )
+    }
+
+    /// The foot of the transcript while it records: a red dot, the time so far, what the mic hears
+    /// and Stop (Evernote and Notion keep these with the recording itself).
+    fn recording_foot(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let clock = self.recorder.as_ref().map(|r| elapsed(r.started.elapsed().as_secs()));
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(14.))
+            .pr(px(8.))
+            .py(px(8.))
+            .bg(t.fill_hover)
+            // Red is a mark here, never text: as small text it would not clear 4.5:1.
+            .child(div().size(px(8.)).rounded(px(4.)).bg(t.record_fill))
+            .child(div().text_size(px(12.)).children(clock))
+            .child(
+                div().h(px(14.)).flex().items_center().gap(px(2.)).children(self.levels.iter().map(|level| {
+                    div().w(px(3.)).h(px(3. + 11. * level)).rounded(px(2.)).bg(t.text_secondary)
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("stop-recording")
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.))
+                    .bg(t.text_primary)
+                    .text_color(t.bg_page)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .active(|style| style.opacity(0.75))
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 1 {
+                            this.toggle_record(cx);
+                        }
+                    }))
+                    .child("Stop"),
+            )
     }
 }
 
@@ -1223,12 +1792,16 @@ impl Render for Root {
             .text_color(t.text_primary)
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
+            // Any press in the main window closes the input menu, as a menu does (the cog's own
+            // press then sees it just closed and leaves it shut).
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_input_menu(cx)))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
                 this.open(Launch::Claude { resume: None, args: Vec::new() }, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewShell, window, cx| {
                 this.open(Launch::Shell, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &Record, _, cx| this.toggle_record(cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(id) = this.active {
                     this.close(id, window, cx);
@@ -1247,6 +1820,28 @@ impl Render for Root {
             .children(sidebar)
             .child(self.main_column(t, cx))
     }
+}
+
+/// A row at the top of the sidebar: an icon, what it does, and its shortcut at the end.
+fn nav_row(id: &'static str, icon: Svg, label: impl Into<SharedString>, key: Option<&'static str>, t: Tokens) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(px(8.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(move |style| style.bg(t.fill_hover))
+        .active(move |style| style.bg(t.fill_pressed))
+        .child(icon.flex_none())
+        .child(div().flex_1().truncate().child(label.into()))
+        .when_some(key, |row, key| {
+            row.child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.text_secondary).child(key))
+        })
 }
 
 fn section_label(text: &'static str, t: Tokens) -> impl IntoElement {
@@ -1270,6 +1865,11 @@ impl AssetSource for Icons {
             "trash.svg" => include_bytes!("icons/trash.svg"),
             "close.svg" => include_bytes!("icons/close.svg"),
             "check.svg" => include_bytes!("icons/check.svg"),
+            "mic.svg" => include_bytes!("icons/mic.svg"),
+            "claude.svg" => include_bytes!("icons/claude.svg"),
+            "terminal.svg" => include_bytes!("icons/terminal.svg"),
+            "folder.svg" => include_bytes!("icons/folder.svg"),
+            "settings.svg" => include_bytes!("icons/settings.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(icon)))
@@ -1280,13 +1880,15 @@ impl AssetSource for Icons {
     }
 }
 
-fn menus(sidebar_open: bool) -> Vec<Menu> {
+fn menus(sidebar_open: bool, recording: bool) -> Vec<Menu> {
     let sidebar = if sidebar_open { "Hide Sidebar" } else { "Show Sidebar" };
+    let record = if recording { "Stop Recording" } else { "Record Audio" };
     vec![
         Menu::new("Cargo").items([MenuItem::action("Quit Cargo", Quit)]),
         Menu::new("File").items([
             MenuItem::action("New Session", NewSession),
             MenuItem::action("New Shell", NewShell),
+            MenuItem::action(record, Record),
             MenuItem::action("Find Session", FindSession),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
@@ -1305,6 +1907,43 @@ fn type_into(text: &mut String, keystroke: &Keystroke) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Files or folders let go over a terminal are typed in as their paths, as in Ghostty.
+fn drop_paths(terminal: Entity<Terminal>, paths: &[PathBuf], window: &mut Window, cx: &mut App) {
+    let text = drop_text(paths);
+    if text.is_empty() {
+        return;
+    }
+    // The window's key listeners belong to views that may be mid-update here: send after.
+    window.defer(cx, move |window, cx| {
+        terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+        // The terminal takes text only through a key press; one with no key name reaches the
+        // program as a paste, so nothing runs until the person presses Return.
+        window.dispatch_keystroke(Keystroke { key_char: Some(text), ..Default::default() }, cx);
+    });
+}
+
+/// The paths as one line a shell reads back as the same paths: Ghostty's set of escaped
+/// characters, a space between paths.
+// shortcut: a path with a line break or another control character is left out, since typed
+// raw it would press Return; write it as $'...' if such a name ever needs dropping.
+fn drop_text(paths: &[PathBuf]) -> String {
+    let escape = |path: &PathBuf| {
+        let path = path.to_string_lossy();
+        let mut text = String::new();
+        for c in path.chars() {
+            if c.is_control() {
+                return None;
+            }
+            if "\\ ()[]{}<>\"'`!#$&;|*?".contains(c) {
+                text.push('\\');
+            }
+            text.push(c);
+        }
+        Some(text)
+    };
+    paths.iter().filter_map(escape).collect::<Vec<_>>().join(" ")
 }
 
 /// How long the question "Move n sessions to the Trash?" must be up before Move answers it.
@@ -1441,13 +2080,367 @@ fn small_button(id: impl Into<ElementId>, label: &'static str, acts: bool, t: To
     }
 }
 
-/// A pressable sidebar row: 44px tall, the whole row is the target.
+/// A pressable sidebar row: 32 px for one line, taller when it has more to say; the whole row is
+/// the target.
+/// The menu under the cog beside Record: the input recordings use, a meter to test it, and every
+/// device and input, virtual audio paths included. A small window of its own, since nothing can be
+/// drawn over the terminal; it closes when it stops being the active window, or on Escape.
+struct InputMenu {
+    home: PathBuf,
+    /// The pick (device id, input number, its words), kept in `input_file`; None = the Mac's default.
+    input: Option<(String, u32, String)>,
+    /// Every input there is, read when the window opens; None until the read is back.
+    inputs: Option<Vec<Input>>,
+    /// The device open to its inputs.
+    open_device: Option<String>,
+    /// `listen --meter` on the input in use, while the window is open; its level lands in `level_file`.
+    meter: Option<std::process::Child>,
+    level_file: PathBuf,
+    levels: VecDeque<f32>,
+    /// Why the test hears nothing or the pick was not kept, in words; shown under the input's name.
+    problem: Option<String>,
+    dark: bool,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl InputMenu {
+    fn new(home: PathBuf, run_dir: PathBuf, forced_dark: Option<bool>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_native_titlebar_visibility(false);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            input: read_input(&home),
+            home,
+            inputs: None,
+            open_device: None,
+            meter: None,
+            level_file: run_dir.join("input-menu.level"),
+            levels: VecDeque::from([0.; 16]),
+            problem: None,
+            dark: forced_dark.unwrap_or_else(|| theme::is_dark(window.appearance())),
+            focus,
+            _subscriptions: vec![
+                cx.observe_window_appearance(window, move |this, window, cx| {
+                    this.dark = forced_dark.unwrap_or_else(|| theme::is_dark(window.appearance()));
+                    cx.notify();
+                }),
+                // A click anywhere else, in Cargo or another app, closes it, like a menu. Not before the
+                // meter first hears: the Mac's one-time microphone question takes the focus then.
+                cx.observe_window_activation(window, |this, window, _| {
+                    if !window.is_window_active() && this.level_file.exists() {
+                        window.remove_window();
+                    }
+                }),
+            ],
+        };
+        this.read_inputs(cx);
+        this.start_meter();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this.update(cx, |this, cx| this.read_level(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    /// Reads every input off the window's thread: the Mac's audio service can stall (restarting, a
+    /// Bluetooth device waking), and the window must not wait on it.
+    fn read_inputs(&mut self, cx: &mut Context<Self>) {
+        let read = cx.background_executor().spawn(async { list_inputs() });
+        cx.spawn(async move |this, cx| {
+            let inputs = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.open_device = in_use(&inputs, this.input.as_ref()).map(|i| i.uid.clone());
+                this.inputs = Some(inputs);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// (Re)starts the meter on the input in use. It records and keeps nothing.
+    fn start_meter(&mut self) {
+        self.stop_meter();
+        let _ = std::fs::remove_file(&self.level_file);
+        self.levels = VecDeque::from([0.; 16]);
+        self.meter = std::process::Command::new(listen_path())
+            .arg("--meter")
+            .env("LISTEN_LEVEL", &self.level_file)
+            .envs(self.input.iter().flat_map(|(uid, channel, _)| {
+                [("LISTEN_DEVICE", uid.clone()), ("LISTEN_CHANNEL", channel.to_string())]
+            }))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+        self.problem = self.meter.is_none().then(|| "The test could not start.".to_owned());
+    }
+
+    fn stop_meter(&mut self) {
+        if let Some(mut meter) = self.meter.take() {
+            let _ = meter.kill();
+            let _ = meter.wait();
+        }
+    }
+
+    fn read_level(&mut self, cx: &mut Context<Self>) {
+        // The meter leaves only when it cannot hear the input (no microphone permission, no device).
+        if let Some(meter) = &mut self.meter
+            && !matches!(meter.try_wait(), Ok(None))
+        {
+            self.meter = None;
+            self.levels = VecDeque::from([0.; 16]);
+            self.problem = Some(
+                "Can't hear this input. Allow Cargo in System Settings > Privacy & Security > Microphone, or pick another."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let level = std::fs::read_to_string(&self.level_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .unwrap_or(0.);
+        let level = (level.clamp(0., 1.) * 20.).round() / 20.;
+        if self.levels.iter().all(|bar| *bar == level) {
+            return;
+        }
+        self.levels.pop_front();
+        self.levels.push_back(level);
+        cx.notify();
+    }
+
+    /// Keeps the input for every recording from now on, and moves the meter to it.
+    fn choose_input(&mut self, index: usize, cx: &mut Context<Self>) {
+        let inputs = self.inputs.as_deref().unwrap_or_default();
+        let Some(input) = inputs.get(index) else { return };
+        let words = input_label(inputs, Some(&(input.uid.clone(), input.channel, String::new())));
+        let file = input_file(&self.home);
+        let saved = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+            std::fs::write(&file, format!("{}\t{}\t{words}\n", input.uid, input.channel))
+        });
+        // Recording reads the pick from the file, so a pick that was not written was not made.
+        if let Err(error) = saved {
+            self.problem = Some(format!("That input was not kept: {error}"));
+            cx.notify();
+            return;
+        }
+        self.input = Some((input.uid.clone(), input.channel, words));
+        self.start_meter();
+        cx.notify();
+    }
+}
+
+impl Drop for InputMenu {
+    fn drop(&mut self) {
+        self.stop_meter();
+    }
+}
+
+impl Render for InputMenu {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::tokens(self.dark);
+        let inputs = self.inputs.as_deref().unwrap_or_default();
+        let using = in_use(inputs, self.input.as_ref());
+        let heard = self.levels.iter().rev().take(5).any(|level| *level > 0.15);
+        let mut rows = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            let count = inputs.iter().filter(|other| other.uid == input.uid).count();
+            let open = count > 1 && self.open_device.as_deref() == Some(input.uid.as_str());
+            if input.channel == 1 {
+                let here = using.filter(|using| using.uid == input.uid);
+                // A device with one input is picked whole; a closed one with several says which is in use.
+                let picked = count == 1 && here.is_some();
+                let end = match here {
+                    Some(using) if count > 1 && !open => using.name.clone(),
+                    _ if count > 1 => format!("{count} inputs"),
+                    _ => String::new(),
+                };
+                let uid = input.uid.clone();
+                rows.push(
+                    row(("device", index), t)
+                        .when(picked, |row| row.bg(t.fill_selected))
+                        .when(!picked, |row| row.hover(move |style| style.bg(t.fill_hover)))
+                        .active(move |style| style.bg(t.fill_pressed))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if count == 1 {
+                                this.choose_input(index, cx);
+                            } else {
+                                let shut = this.open_device.as_deref() == Some(uid.as_str());
+                                this.open_device = (!shut).then(|| uid.clone());
+                                cx.notify();
+                            }
+                        }))
+                        .child(row_line(input.device.clone(), FontWeight::MEDIUM, end, t))
+                        .when(picked, |row| row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary)))
+                        .into_any_element(),
+                );
+            }
+            if open {
+                let picked = using == Some(input);
+                rows.push(
+                    row(("input", index), t)
+                        .pl(px(PAST_INDENT))
+                        .when(picked, |row| row.bg(t.fill_selected))
+                        .when(!picked, |row| row.hover(move |style| style.bg(t.fill_hover)))
+                        .active(move |style| style.bg(t.fill_pressed))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_input(index, cx)))
+                        .child(row_line(input.name.clone(), FontWeight::NORMAL, String::new(), t))
+                        .when(picked, |row| row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary)))
+                        .into_any_element(),
+                );
+            }
+        }
+        div()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &CloseTab, window, _| window.remove_window()))
+            .on_key_down(|event: &KeyDownEvent, window, _| {
+                if event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg_page)
+            .text_color(t.text_primary)
+            .font_family(".SystemUIFont")
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .pb(px(8.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Recording input"),
+            )
+            .child(
+                // The test: what the input in use hears right now. Nothing is recorded.
+                div()
+                    .mx(px(8.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(8.))
+                    .bg(t.bg_sidebar)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(svg().path("mic.svg").size(px(16.)).flex_none().text_color(t.text_secondary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(input_label(inputs, self.input.as_ref())))
+                            .child(match &self.problem {
+                                Some(problem) => div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).child(problem.clone()),
+                                None => div()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(if heard { "Hearing you" } else { "Speak to test it" }),
+                            }),
+                    )
+                    .child(
+                        div().h(px(20.)).flex_none().flex().items_center().gap(px(2.)).children(self.levels.iter().map(|level| {
+                            div().w(px(3.)).h(px(3. + 17. * level)).rounded(px(2.)).bg(t.text_secondary)
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("inputs")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .pb(px(8.))
+                    .when(inputs.is_empty(), |list| {
+                        let note = if self.inputs.is_none() { "Looking for inputs" } else { "No inputs found" };
+                        list.child(div().px(px(12.)).py(px(6.)).text_size(px(13.)).text_color(t.text_secondary).child(note))
+                    })
+                    .children(rows),
+            )
+    }
+}
+
+/// `listen`, Cargo's recorder, built into the app beside it.
+fn listen_path() -> PathBuf {
+    std::env::current_exe().unwrap_or_default().with_file_name("listen")
+}
+
+/// Every input the Mac can record from now, by `listen --inputs` (none when it cannot run).
+fn list_inputs() -> Vec<Input> {
+    let out = std::process::Command::new(listen_path()).arg("--inputs").stderr(std::process::Stdio::null()).output();
+    out.map(|out| parse_inputs(&String::from_utf8_lossy(&out.stdout))).unwrap_or_default()
+}
+
+/// `listen --inputs`'s lines: device id, input number, device name, input name, `default` or nothing.
+fn parse_inputs(text: &str) -> Vec<Input> {
+    text.lines()
+        .filter_map(|line| {
+            let mut field = line.split('\t');
+            Some(Input {
+                uid: field.next()?.to_owned(),
+                channel: field.next()?.parse().ok()?,
+                device: field.next()?.to_owned(),
+                name: field.next()?.to_owned(),
+                default: field.next() == Some("default"),
+            })
+        })
+        .collect()
+}
+
+/// Where the picked input is kept: device id, input number and its words, a tab between.
+fn input_file(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/terminal-beta/input")
+}
+
+fn read_input(home: &Path) -> Option<(String, u32, String)> {
+    let text = std::fs::read_to_string(input_file(home)).ok()?;
+    let mut field = text.trim_end_matches('\n').splitn(3, '\t');
+    Some((field.next()?.to_owned(), field.next()?.parse().ok()?, field.next().unwrap_or_default().to_owned()))
+}
+
+/// The input a recording would use now: the picked one when it is plugged in, else the Mac's default.
+fn in_use<'a>(inputs: &'a [Input], picked: Option<&(String, u32, String)>) -> Option<&'a Input> {
+    match picked {
+        Some((uid, channel, _)) => inputs.iter().find(|input| &input.uid == uid && input.channel == *channel),
+        None => inputs.iter().find(|input| input.default),
+    }
+}
+
+/// The input in words: "A MIC/LINE/HIZ 1 · Universal Audio Thunderbolt", or a one-input device's name.
+/// A picked input that is unplugged says so (`listen` records from the Mac's default then).
+fn input_label(inputs: &[Input], picked: Option<&(String, u32, String)>) -> String {
+    match (in_use(inputs, picked), picked) {
+        (Some(input), _) if inputs.iter().filter(|other| other.uid == input.uid).count() > 1 => {
+            format!("{} · {}", input.name, input.device)
+        }
+        (Some(input), _) => input.device.clone(),
+        (None, Some((_, _, words))) => format!("{words}, not connected"),
+        (None, None) => "Microphone".into(),
+    }
+}
+
 fn row(id: impl Into<ElementId>, _t: Tokens) -> Stateful<Div> {
     div()
         .id(id)
-        .min_h(px(44.))
+        .min_h(px(32.))
         .flex_none()
         .px(px(12.))
+        .py(px(6.))
         .flex()
         .items_center()
         .gap(px(10.))
@@ -1455,19 +2448,63 @@ fn row(id: impl Into<ElementId>, _t: Tokens) -> Stateful<Div> {
         .cursor_pointer()
 }
 
-fn row_text(
-    title: impl Into<SharedString>,
-    weight: FontWeight,
-    line: String,
-    line_color: gpui::Rgba,
-) -> impl IntoElement {
+/// One line: the name, and at its end the state or age in the secondary color.
+fn row_line(title: impl Into<SharedString>, weight: FontWeight, end: String, t: Tokens) -> Div {
     div()
         .flex_1()
         .min_w_0()
         .flex()
-        .flex_col()
-        .child(div().truncate().text_size(px(13.)).font_weight(weight).child(title.into()))
-        .child(div().truncate().text_size(px(11.)).text_color(line_color).child(line))
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(weight).child(title.into()))
+        .child(div().flex_none().max_w(px(150.)).truncate().text_size(px(11.)).text_color(t.text_secondary).child(end))
+}
+
+/// Past rows start where an open row's name does (after its dot), under their folder's name.
+const PAST_INDENT: f32 = 30.0;
+
+/// A folder's name over its past sessions. Not pressable.
+fn folder_header(label: String, t: Tokens) -> AnyElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .pt(px(10.))
+        .pb(px(2.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text_secondary)
+        .child(svg().path("folder.svg").size(px(12.)).flex_none().text_color(t.text_secondary))
+        .child(div().min_w_0().truncate().child(label))
+        .into_any_element()
+}
+
+/// A folder by its own name; home is `~`.
+fn folder_name(folder: &Path, home: &Path) -> String {
+    match folder.file_name() {
+        Some(name) if folder != home => name.to_string_lossy().into_owned(),
+        _ => display_path(folder, home),
+    }
+}
+
+/// Each folder's header: its name, or its whole path when another folder in the list has the same
+/// name; home is `~`.
+fn folder_labels<'a>(sessions: &[&'a SessionMeta], home: &Path) -> HashMap<&'a Path, String> {
+    let folders: HashSet<&Path> = sessions.iter().map(|session| session.last_cwd.as_path()).collect();
+    let name = |folder: &Path| folder.file_name().map(|name| name.to_string_lossy().into_owned());
+    folders
+        .iter()
+        .map(|&folder| {
+            let shared = folders.iter().filter(|other| name(other) == name(folder)).count() > 1;
+            let label = match name(folder) {
+                Some(name) if !shared && folder != home => name,
+                _ => display_path(folder, home),
+            };
+            (folder, label)
+        })
+        .collect()
 }
 
 /// The folder as a person reads it: `~/Desktop/site`, not `/Users/name/Desktop/site`.
@@ -1484,9 +2521,9 @@ fn when(then: SystemTime, now: SystemTime) -> String {
     let seconds = now.duration_since(then).map_or(0, |age| age.as_secs());
     match seconds {
         0..60 => "now".to_owned(),
-        60..3_600 => format!("{}m ago", seconds / 60),
-        3_600..86_400 => format!("{}h ago", seconds / 3_600),
-        86_400..604_800 => format!("{}d ago", seconds / 86_400),
+        60..3_600 => format!("{}m", seconds / 60),
+        3_600..86_400 => format!("{}h", seconds / 3_600),
+        86_400..604_800 => format!("{}d", seconds / 86_400),
         _ => jiff::Timestamp::try_from(then).map_or_else(
             |_| String::new(),
             |stamp| {
@@ -1494,6 +2531,41 @@ fn when(then: SystemTime, now: SystemTime) -> String {
             },
         ),
     }
+}
+
+/// Where the recording saved its text, from `listen`'s last line:
+/// "Saved to ~/Desktop/Recordings/<name>.txt, audio beside it."
+fn saved_transcript(lines: &[String], home: &Path) -> Option<PathBuf> {
+    let path = lines.last()?.strip_prefix("Saved to ")?.strip_suffix(", audio beside it.")?;
+    Some(match path.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(path),
+    })
+}
+
+/// The lines a recording wrote, blank ones left out. Read whole each tick: an hour of talk is
+/// about 50 KB.
+/// A line of what was said, `[m:ss] ...`, as opposed to the recorder's own notes.
+fn is_phrase(line: &str) -> bool {
+    line.strip_prefix('[').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `Speaker 2: what was said` split into the name and the words.
+fn speaker(text: &str) -> Option<(&str, &str)> {
+    let (who, said) = text.split_once(": ")?;
+    who.strip_prefix("Speaker ")?.parse::<u32>().ok()?;
+    Some((who, said))
+}
+
+/// Seconds as the header shows them: 0:07, 12:40, 1:02:09.
+fn elapsed(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+fn log_lines(log: &Path) -> Vec<String> {
+    let text = std::fs::read(log).unwrap_or_default();
+    String::from_utf8_lossy(&text).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
 /// Removes the hook files left by runs that are no longer alive (a crash skips the cleanup).
@@ -1538,14 +2610,21 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-n", NewSession, None),
             KeyBinding::new("cmd-t", NewShell, None),
+            KeyBinding::new("cmd-shift-r", Record, None),
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("cmd-p", FindSession, None),
             KeyBinding::new("cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus(menus(std::env::var("TERMINAL_BETA_POSE").as_deref() != Ok("hidden")));
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.set_menus(menus(std::env::var("TERMINAL_BETA_POSE").as_deref() != Ok("hidden"), false));
+        // Closing the input menu leaves Cargo open; closing the main window quits.
+        cx.on_window_closed(|cx, _| {
+            if !cx.windows().iter().any(|window| window.downcast::<Root>().is_some()) {
+                cx.quit();
+            }
+        })
+        .detach();
 
         // The checks run while the person works. Their window never takes the keyboard and
         // shows only a corner at the edge of the screen; it still paints, and is captured, whole.
@@ -1581,6 +2660,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_input_row_names_the_input_in_use() {
+        let inputs = parse_inputs(
+            "ua\t1\tUniversal Audio Thunderbolt\tA MIC/LINE/HIZ 1\tdefault\nua\t19\tUniversal Audio Thunderbolt\tB MIC/LINE 3\t\n\
+             teams\t1\tMicrosoft Teams Audio\tInput 1\t\nnot a line\n",
+        );
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(input_label(&inputs, None), "A MIC/LINE/HIZ 1 · Universal Audio Thunderbolt");
+        let sphere = ("ua".to_owned(), 19, String::new());
+        assert_eq!(input_label(&inputs, Some(&sphere)), "B MIC/LINE 3 · Universal Audio Thunderbolt");
+        assert_eq!(input_label(&inputs, Some(&("teams".to_owned(), 1, String::new()))), "Microsoft Teams Audio");
+        let gone = ("opal".to_owned(), 1, "Opal C1 Audio Mic".to_owned());
+        assert_eq!(input_label(&inputs, Some(&gone)), "Opal C1 Audio Mic, not connected");
+        assert_eq!(in_use(&inputs, Some(&gone)), None);
+        assert_eq!(input_label(&[], None), "Microphone");
+    }
+
+    #[test]
+    fn the_transcript_panel_shows_every_line_written_and_no_blank_ones() {
+        let log = std::env::temp_dir().join(format!("terminal-beta-record-{}.log", std::process::id()));
+        assert!(log_lines(&log).is_empty());
+        std::fs::write(&log, "Recording from the mic.\n[0:02] Hello there.\n\nStopped. Finishing the text...\n").unwrap();
+        assert_eq!(log_lines(&log), ["Recording from the mic.", "[0:02] Hello there.", "Stopped. Finishing the text..."]);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn speaker_names_and_the_header_clock_read_right() {
+        assert_eq!(speaker("Speaker 2: Okay, let's wrap up."), Some(("Speaker 2", "Okay, let's wrap up.")));
+        assert_eq!(speaker("Note: not a speaker"), None);
+        assert!(is_phrase("[1:02:09] Speaker 1: Works for me.") && !is_phrase("[Profiling] Embedding timings"));
+        assert_eq!(speaker("Speaker one: not a number"), None);
+        assert_eq!((elapsed(7), elapsed(760), elapsed(3729)), ("0:07".into(), "12:40".into(), "1:02:09".into()));
+    }
+
+    #[test]
+    fn the_saved_transcript_is_found_from_the_recorders_last_line() {
+        let home = Path::new("/Users/me");
+        let lines = ["[0:02] Hello.", "Saved to ~/Desktop/Recordings/2026-12-15 7.52.10 AM.txt, audio beside it."]
+            .map(String::from);
+        assert_eq!(
+            saved_transcript(&lines, home),
+            Some(PathBuf::from("/Users/me/Desktop/Recordings/2026-12-15 7.52.10 AM.txt"))
+        );
+        // Not saved (no mic, or an error): nothing to type.
+        assert_eq!(saved_transcript(&lines[..1], home), None);
+        // The two sides agree on the wording.
+        assert!(include_str!("../listen/main.swift").contains(r#"print("Saved to \(textURL.path.replacingOccurrences(of: home, with: "~")), audio beside it.")"#));
+    }
+
+    #[test]
+    fn dropped_paths_are_typed_so_a_shell_reads_them_back() {
+        let plain = PathBuf::from("/Users/me/Desktop/terminal-beta");
+        assert_eq!(drop_text(&[plain.clone()]), "/Users/me/Desktop/terminal-beta");
+        let odd = PathBuf::from("/tmp/It's a (new) folder & more");
+        assert_eq!(drop_text(&[odd.clone()]), r"/tmp/It\'s\ a\ \(new\)\ folder\ \&\ more");
+        // The shell itself gives the same paths back.
+        let line = format!("printf '%s\\n' {}", drop_text(&[plain, odd]));
+        let read = std::process::Command::new("/bin/zsh").args(["-fc", &line]).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&read.stdout),
+            "/Users/me/Desktop/terminal-beta\n/tmp/It's a (new) folder & more\n"
+        );
+        // A name with a line break would press Return: it is not typed.
+        let breaks = [PathBuf::from("/tmp/a\n~/run.sh"), PathBuf::from("/tmp/b")];
+        assert_eq!(drop_text(&breaks), "/tmp/b");
+    }
+
+    #[test]
     fn a_shift_click_takes_every_row_between_the_two_clicks() {
         let list = ["a", "b", "c", "d"];
         assert_eq!(span(&list, Some("b"), "d"), ["b", "c", "d"]);
@@ -1612,13 +2759,35 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_named_short_unless_two_share_a_name() {
+        let home = Path::new("/Users/someone");
+        let at = |dir: &str| SessionMeta {
+            id: dir.into(),
+            path: PathBuf::new(),
+            title: String::new(),
+            named: false,
+            cwd: PathBuf::from(dir),
+            last_cwd: PathBuf::from(dir),
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let (a, b, c, d) = (at("/Users/someone/code/site"), at("/Users/someone/old/site"), at("/Users/someone/recipes"), at("/Users/someone"));
+        let labels = folder_labels(&[&a, &b, &c, &d], home);
+        assert_eq!(labels[Path::new("/Users/someone/code/site")], "~/code/site");
+        assert_eq!(labels[Path::new("/Users/someone/old/site")], "~/old/site");
+        assert_eq!(labels[Path::new("/Users/someone/recipes")], "recipes");
+        assert_eq!(labels[Path::new("/Users/someone")], "~");
+        assert_eq!(folder_name(Path::new("/Users/someone/Desktop/terminal-beta"), home), "terminal-beta");
+        assert_eq!(folder_name(home, home), "~");
+    }
+
+    #[test]
     fn recent_times_are_relative_and_old_ones_are_month_day_year() {
         let now = SystemTime::now();
         let ago = |seconds: u64| when(now - Duration::from_secs(seconds), now);
         assert_eq!(ago(5), "now");
-        assert_eq!(ago(59 * 60), "59m ago");
-        assert_eq!(ago(5 * 3_600), "5h ago");
-        assert_eq!(ago(6 * 86_400), "6d ago");
+        assert_eq!(ago(59 * 60), "59m");
+        assert_eq!(ago(5 * 3_600), "5h");
+        assert_eq!(ago(6 * 86_400), "6d");
         let date = ago(30 * 86_400);
         let parts: Vec<&str> = date.split('/').collect();
         assert_eq!(parts.len(), 3, "{date}");

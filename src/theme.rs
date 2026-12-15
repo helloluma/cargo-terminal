@@ -18,6 +18,12 @@ pub struct Tokens {
     pub accent_mark: Rgba,
     pub accent_text: Rgba,
     pub accent_fill: Rgba,
+    /// The mic button while it records, and its icon. Red means recording, nothing else.
+    pub record_fill: Rgba,
+    pub record_icon: Rgba,
+    /// Claude's spark on New session, in Claude's color: a logo, not a state, so it is the one
+    /// place that color appears without meaning "waiting on you".
+    pub claude_mark: Rgba,
     pub terminal: TerminalTheme,
 }
 
@@ -32,6 +38,7 @@ struct Palette {
     accent_mark: u32,
     accent_text: u32,
     accent_fill_alpha: u32,
+    record: u32,
     ansi: [u32; 16],
 }
 
@@ -45,6 +52,7 @@ const LIGHT: Palette = Palette {
     accent_mark: 0xC96442,
     accent_text: 0x9A4526,
     accent_fill_alpha: 0x29,
+    record: 0xD93A2B,
     ansi: [
         0x1F1E1D, 0xB3392B, 0x3D7A2E, 0x8F5F00, 0x2B5FA8, 0x7B4BA0, 0x1F7A72, 0x5E5D59,
         0x7D7B73, 0xC0392B, 0x2F7D32, 0x9C5D00, 0x1F6FD0, 0x9447C2, 0x0C7C73, 0x3A3936,
@@ -61,11 +69,16 @@ const DARK: Palette = Palette {
     accent_mark: 0xD97757,
     accent_text: 0xE8956F,
     accent_fill_alpha: 0x33,
+    record: 0xE5483B,
     ansi: [
         0x2B2A27, 0xE06C5B, 0x8FB573, 0xD9A441, 0x6FA3D8, 0xB58BD0, 0x5FB3A8, 0xC9C6BA,
         0x7A7870, 0xF08A78, 0xA8CC8A, 0xEBC06A, 0x8FBDEA, 0xCBA6E3, 0x7FCCC1, 0xF3F1E8,
     ],
 };
+
+const RECORD_ICON: u32 = 0xFFFFFF;
+/// Claude's own orange, on the sidebar in both modes.
+const CLAUDE_MARK: u32 = 0xC96442;
 
 pub fn is_dark(appearance: WindowAppearance) -> bool {
     matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
@@ -85,6 +98,9 @@ pub fn tokens(dark: bool) -> Tokens {
         accent_mark: rgb(p.accent_mark),
         accent_text: rgb(p.accent_text),
         accent_fill: rgba((p.accent_mark << 8) | p.accent_fill_alpha),
+        record_fill: rgb(p.record),
+        record_icon: rgb(RECORD_ICON),
+        claude_mark: rgb(CLAUDE_MARK),
         terminal: TerminalTheme::new(
             terminal_color(p.bg_page),
             terminal_color(p.text_primary),
@@ -151,6 +167,23 @@ mod tests {
         for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
             let ratio = contrast(p.accent_mark, p.bg_sidebar);
             assert!(ratio >= 3.0, "{name}: accent mark is {ratio:.2}:1");
+        }
+    }
+
+    #[test]
+    fn the_record_button_and_its_icon_clear_3_to_1() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            let button = contrast(p.record, p.bg_sidebar);
+            let icon = contrast(RECORD_ICON, p.record);
+            assert!(button >= 3.0 && icon >= 3.0, "{name}: button {button:.2}:1, icon {icon:.2}:1");
+        }
+    }
+
+    #[test]
+    fn claudes_spark_clears_3_to_1_in_the_sidebar() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            let mark = contrast(CLAUDE_MARK, p.bg_sidebar);
+            assert!(mark >= 3.0, "{name}: {mark:.2}:1");
         }
     }
 

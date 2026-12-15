@@ -2,3 +2,4 @@ target/
 .verify/
 Cargo.app/
 icon/Cargo.png
+listen/.build/
