@@ -2,7 +2,7 @@
 
 A Mac terminal built around Claude Code. Free.
 
-![Cargo with a Claude Code session waiting for an answer](docs/cargo.png)
+![Cargo: past sessions grouped by folder, a shell, and a recording's transcript with each speaker named](docs/transcript.png)
 
 ## The problem
 
@@ -28,8 +28,6 @@ It is also a plain terminal. New shell opens your login shell, and anything that
 Press Record in a session's header, or Shift-Command-R, and Cargo writes down what is said. The words show up as you say them. Press Stop and the transcript's path is typed into that same session, so Claude Code can read it. Talk through a plan, a problem or a meeting instead of typing it.
 
 ![Recording: the finished lines with their times, the words still being said under them, and the time so far beside Stop](docs/record.png)
-
-![After Stop: each line says who spoke, and where the transcript and the audio were saved](docs/transcript.png)
 
 - **It runs on your Mac.** Apple's speech engine, the one behind Voice Memos and Notes, turns the audio into text. The audio and the text are never sent anywhere.
 - **It names the speakers.** When more than one voice is heard, each saved line says who: Speaker 1, Speaker 2. This also runs on your Mac; its 21 MB model downloads the first time.
