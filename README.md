@@ -21,6 +21,15 @@ Cargo is built on Ghostty's engine, so the terminal itself is the same. The diff
 
 It is also a plain terminal. New shell opens your login shell, and anything that runs in a terminal runs here.
 
+## Record what is said
+
+Press Record in a session's header, or Shift-Command-R, and Cargo writes down what is said. The words show up as you say them. Press Stop and the transcript's path is typed into that same session, so Claude Code can read it. Talk through a plan, a problem or a meeting instead of typing it.
+
+- **It runs on your Mac.** Apple's speech engine, the one behind Voice Memos and Notes, turns the audio into text. The audio and the text are never sent anywhere.
+- **It names the speakers.** When more than one voice is heard, each saved line says who: Speaker 1, Speaker 2. This also runs on your Mac; its 21 MB model downloads the first time.
+- **Any mic or audio path.** The cog beside Record lists every input on the Mac, each input of an audio interface included. A meter shows what the one you pick hears, so you can test it before you record.
+- **Every recording is kept.** The audio and the text are saved in `~/Desktop/Recordings`. The text is written as it is heard, so closing the tab loses nothing.
+
 ## How I use it
 
 It is the terminal I open every day to run Claude Code. It helps me do three things: keep several sessions going and see all of them in one place, see right away which one is waiting on me, and get back to any older session by searching for it instead of remembering where it ran.
@@ -29,12 +38,13 @@ It is the terminal I open every day to run Claude Code. It helps me do three thi
 
 - **Ghostty's terminal engine.** The terminal itself is libghostty, the engine inside [Ghostty](https://ghostty.org), so text, speed and keys behave the way they do there. Cargo reads your Ghostty font and key settings if you have them.
 - **GPUI**, the interface toolkit from the Zed editor, draws the window and the sidebar.
-- **Rust** for the rest, about 2,000 lines.
+- **Apple's speech engine** (SpeechAnalyzer, new in macOS 26) for Record, with [FluidAudio](https://github.com/FluidInference/FluidAudio) to tell voices apart. The recorder is a small Swift program, `listen`, built into the app.
+- **Rust** for the rest, about 3,500 lines.
 - **Claude Code's own hooks and session files.** The live state and the session list come from there.
 
 ## Install
 
-You need a Mac with Apple silicon, [Claude Code](https://claude.com/claude-code), Rust, Zig 0.17, and Xcode with its Metal toolchain.
+You need a Mac with Apple silicon on macOS 26, [Claude Code](https://claude.com/claude-code), Rust, Zig 0.17, and Xcode 26 with its Metal toolchain.
 
 ```sh
 git clone https://github.com/helloluma/cargo-terminal

@@ -1,10 +1,10 @@
 // listen: Cargo's recorder. Apple's on-device speech engine (SpeechAnalyzer) turns audio into text.
-//   listen           records the default microphone until Control-C (Cargo's mic button sends it), or
+//   listen           records the default microphone until Control-C (Cargo's Stop sends it), or
 //                    until whatever started it goes away, then saves ~/Desktop/Recordings/<date time>.m4a
 //                    and .txt (the text is written as it is heard). Each line printed is also what
 //                    Cargo shows under the button, so they stay short.
 //   listen FILE...   writes FILE.txt beside each audio file, such as a phone recording
-//   listen --inputs  lists every input the Mac can record from, for Cargo's Settings
+//   listen --inputs  lists every input the Mac can record from, for Cargo's input menu
 //   listen --meter   writes what the input hears to LISTEN_LEVEL ten times a second, recording nothing
 //   (LISTEN_DEVICE and LISTEN_CHANNEL, set by Cargo, pick the device and its input; the Mac's default otherwise)
 // When more than one voice is heard, each saved line says who: `[0:09] Speaker 2: ...` (FluidAudio,
