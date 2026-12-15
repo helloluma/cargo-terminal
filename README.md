@@ -19,11 +19,17 @@ Cargo is built on Ghostty's engine, so the terminal itself is the same. The diff
 - **It gets out of the way.** Command-B hides the sidebar and leaves only the shell.
 - **Nothing of yours is changed.** Cargo hands its hooks to each session it starts. Your Claude Code settings file is never edited.
 
+![The sidebar in light mode: past sessions grouped by folder, with rename and Trash on the row under the pointer](docs/sessions.png)
+
 It is also a plain terminal. New shell opens your login shell, and anything that runs in a terminal runs here.
 
 ## Record what is said
 
 Press Record in a session's header, or Shift-Command-R, and Cargo writes down what is said. The words show up as you say them. Press Stop and the transcript's path is typed into that same session, so Claude Code can read it. Talk through a plan, a problem or a meeting instead of typing it.
+
+![Recording: the finished lines with their times, the words still being said under them, and the time so far beside Stop](docs/record.png)
+
+![After Stop: each line says who spoke, and where the transcript and the audio were saved](docs/transcript.png)
 
 - **It runs on your Mac.** Apple's speech engine, the one behind Voice Memos and Notes, turns the audio into text. The audio and the text are never sent anywhere.
 - **It names the speakers.** When more than one voice is heard, each saved line says who: Speaker 1, Speaker 2. This also runs on your Mac; its 21 MB model downloads the first time.
