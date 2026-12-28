@@ -777,6 +777,8 @@ impl Root {
         let ids: Vec<String> = self.past_sessions().iter().map(|session| session.id.clone()).collect();
         pick_all(&mut self.picked, &ids);
         (self.pick_from, self.pick_ask) = (None, None);
+        // Select all is Select none now: the rest of a double-click must not undo it.
+        self.swapped = Instant::now();
         cx.notify();
     }
 

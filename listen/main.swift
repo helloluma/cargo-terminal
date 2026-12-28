@@ -270,7 +270,12 @@ func assembly(audio: URL) async -> [String]? {
         var (lines, failure): ([String]?, Error?) = (nil, nil)
         do { lines = try await assemblyLines(of: id, every: 3) { try await call($0) } } catch { failure = error }
         // Its text is on this Mac now, or never will be: the audio and the transcript come off AssemblyAI.
-        _ = try? await call("transcript/\(id)", method: "DELETE")
+        var deleted = false
+        for attempt in 0..<3 where !deleted {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            deleted = (try? await call("transcript/\(id)", method: "DELETE")) != nil
+        }
+        if !deleted { print("AssemblyAI may still hold this recording: deleting transcript \(id) there did not work.") }
         if let failure { throw failure }
         return lines
     } catch {
