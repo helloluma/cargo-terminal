@@ -1,4 +1,6 @@
 mod hooks;
+#[cfg(target_os = "macos")]
+mod promise;
 mod sessions;
 mod theme;
 
@@ -84,6 +86,13 @@ struct ClaudeTab {
     events: EventTail,
     settings: PathBuf,
     session_id: Option<String>,
+    /// A question may be on screen, where a typed Return would answer it. True until the session
+    /// starts: Claude Code asks about the folder first and no hook says so.
+    asking: bool,
+    /// The person put a draft away with Control-S, and a second one would bring it back.
+    stashed: bool,
+    /// Talk started a voice call here and has not hung up. The call can also end by itself.
+    called: bool,
 }
 
 /// What a name being typed belongs to.
@@ -106,13 +115,21 @@ struct Root {
     rename_focus: FocusHandle,
     /// Id of the past session whose row asks "Move to Trash?".
     trash_ask: Option<String>,
-    /// Ids of past sessions picked to go to the Trash together. While any is picked, a
-    /// click on a past row picks or drops it.
+    /// Picking several past sessions to go to the Trash together: from Select, or a Shift- or
+    /// Command-click on a past row, until Cancel or the move. A click on a past row picks or
+    /// drops it then, and never opens it.
+    picking: bool,
+    /// Ids of the past sessions picked.
     picked: Vec<String>,
     /// The row clicked last while picking: a Shift-click takes every row from it to the new one.
     pick_from: Option<String>,
     /// When "Move to Trash" was pressed for the picked rows: the bar asks from then on.
     pick_ask: Option<Instant>,
+    /// Every past session is listed, by day, not only the newest few.
+    show_all: bool,
+    /// When a press last put another button under the pointer (Select became Select all, the
+    /// bar began or stopped asking): see `stray`.
+    swapped: Instant,
     /// A newer read of the sessions arrived while rows were being picked and was not shown:
     /// a list that moves under the pointer picks the wrong row. Read again once picking ends.
     held: bool,
@@ -262,9 +279,12 @@ impl Root {
             rename: None,
             rename_focus,
             trash_ask: None,
+            picking: false,
             picked: Vec::new(),
             pick_from: None,
             pick_ask: None,
+            show_all: false,
+            swapped: Instant::now(),
             held: false,
             notice: None,
             recorder: None,
@@ -360,7 +380,7 @@ impl Root {
                     Some(session) => (session.cwd, session.title.into(), Some(session.id)),
                     None => (self.home.clone(), "New session".into(), None),
                 };
-                let claude = ClaudeTab { events: EventTail::new(events), settings, session_id };
+                let claude = ClaudeTab { events: EventTail::new(events), settings, session_id, asking: true, stashed: false, called: false };
                 (command, cwd, title, TabState::Ready, Some(claude))
             }
         };
@@ -446,6 +466,11 @@ impl Root {
 
     /// Runs a few times a second: drops tabs whose program ended and reads new hook events.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            promise::install();
+            promise::FRONT.store(self.active.map_or(0, |id| id + 1), std::sync::atomic::Ordering::Relaxed);
+        }
         let ended: Vec<usize> = self
             .tabs
             .iter()
@@ -478,6 +503,19 @@ impl Root {
             });
         }
 
+        // A check of Talk's keys with no microphone: hangs up where there is no call.
+        if self.pose.as_deref() == Some("hangup")
+            && self.swapped.elapsed() > Duration::from_secs(15)
+            && let Some(tab) = self.tabs.first_mut()
+        {
+            self.pose = None;
+            let id = tab.id;
+            if let Some(claude) = &mut tab.claude {
+                claude.called = true;
+            }
+            self.talk(id, window, cx);
+        }
+
         let (mut changed, mut reread) = (false, false);
         for tab in &mut self.tabs {
             let Some(claude) = &mut tab.claude else {
@@ -493,7 +531,11 @@ impl Root {
                     tab.cwd = cwd.into();
                     changed = true;
                 }
-                let Some(state) = hooks::next_state(&event, &tab.state) else {
+                let next = hooks::next_state(&event, &tab.state);
+                let asking = hooks::still_asking(&event, next.as_ref().unwrap_or(&tab.state), claude.asking);
+                changed |= asking != claude.asking;
+                claude.asking = asking;
+                let Some(state) = next else {
                     continue;
                 };
                 match state {
@@ -508,6 +550,7 @@ impl Root {
                         }
                         tab.named = false;
                         tab.title = "Shell".into();
+                        claude.called = false;
                     }
                     // A session started in a tab that had ended one: /clear, /resume.
                     TabState::Ready if tab.state == TabState::Shell => {
@@ -552,12 +595,7 @@ impl Root {
                 if let (Some(path), Some(lines)) = (&saved, &mut self.transcript)
                     && let Ok(text) = std::fs::read_to_string(path)
                 {
-                    // Phrase for phrase, so the recorder's own lines (which mic, a warning) stay put.
-                    let named: Vec<&str> = text.lines().filter(|line| is_phrase(line)).collect();
-                    if named.len() == lines.iter().filter(|line| is_phrase(line)).count() {
-                        let heard = lines.iter_mut().filter(|line| is_phrase(line));
-                        heard.zip(named).for_each(|(line, name)| *line = name.to_owned());
-                    }
+                    swap_saved(lines, &text);
                 }
                 // Stopped by his press: the session it began in gets the transcript. Ended on its
                 // own (no mic, or it went away): nothing is typed; the panel says where it saved.
@@ -595,10 +633,23 @@ impl Root {
                 Some(_) => self.pending_transcripts.push((id, path)),
             }
         }
-        if !self.picked.is_empty() {
+        // Emails dragged in from Mail arrive as files written after the drop: the same rule, by
+        // drop, so the paths of several emails are typed as one line with spaces.
+        #[cfg(target_os = "macos")]
+        {
+            let mut dropped = promise::DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, paths) in std::mem::take(&mut *dropped) {
+                match self.tabs.iter().find(|tab| tab.id == id) {
+                    None => {}
+                    Some(tab) if self.active == Some(id) && !field => drop_paths(tab.terminal.clone(), &paths, window, cx),
+                    Some(_) => dropped.push((id, paths)),
+                }
+            }
+        }
+        if self.picking {
             changed |= self.prune_picks();
         }
-        if self.held && self.picked.is_empty() {
+        if self.held && !self.picking {
             (self.held, reread) = (false, true);
         }
         if reread {
@@ -634,7 +685,7 @@ impl Root {
                         tab.title = session.title.clone().into();
                     }
                 }
-                if !this.picked.is_empty() {
+                if this.picking {
                     this.held = true;
                     return;
                 }
@@ -671,8 +722,7 @@ impl Root {
             .iter()
             .filter_map(|tab| tab.claude.as_ref()?.session_id.as_deref())
             .collect();
-        let mut sessions: Vec<&SessionMeta> = self
-            .library
+        self.library
             .iter()
             .flatten()
             .filter(|session| !open.contains(&session.id.as_str()))
@@ -681,17 +731,7 @@ impl Root {
                     || session.title.to_lowercase().contains(&filter)
                     || session.last_cwd.to_string_lossy().to_lowercase().contains(&filter)
             })
-            .collect();
-        // Under the folder each last worked in, the folder with the newest session first and
-        // newest first inside it (Codex groups threads by folder). One order for the list and
-        // for Shift-picking, so a range is what he sees.
-        let mut rank: HashMap<&Path, usize> = HashMap::new();
-        for session in &sessions {
-            let next = rank.len();
-            rank.entry(session.last_cwd.as_path()).or_insert(next);
-        }
-        sessions.sort_by_key(|session| rank[session.last_cwd.as_path()]);
-        sessions
+            .collect()
     }
 
     /// Puts the first past session in the state TERMINAL_BETA_POSE names, once.
@@ -704,18 +744,51 @@ impl Root {
         match self.pose.take().as_deref() {
             Some("rename") => self.rename = Some(Rename { target: Target::Session(id), text }),
             Some("trash") => self.trash_ask = Some(id),
-            Some(pose @ ("select" | "select-ask")) => {
+            Some("all") => self.show_all = true,
+            Some(pose @ ("select" | "select-ask" | "select-start")) => {
+                self.picking = true;
                 self.pick_ask = (pose == "select-ask").then(Instant::now);
-                self.picked = past.into_iter().map(|(id, _)| id).collect();
+                if pose != "select-start" {
+                    self.picked = past.into_iter().map(|(id, _)| id).collect();
+                }
             }
             pose => self.pose = pose.map(str::to_owned),
         }
     }
 
-    /// A click on a past row while picking, or the Shift-click that starts it. Shift takes
-    /// every row from the one clicked last to this one.
+    /// Select: past rows take a check mark from here on, and a click picks instead of opening.
+    fn start_picking(&mut self, cx: &mut Context<Self>) {
+        (self.rename, self.trash_ask, self.notice) = (None, None, None);
+        self.picking = true;
+        self.swapped = Instant::now();
+        cx.notify();
+    }
+
+    /// The rest of a double-click that began on the button this one took the place of: not a
+    /// press on this one. Count and time together, since clicks in a row keep counting up and
+    /// the count alone would leave a button dead to someone pressing it again and again.
+    fn stray(&self, event: &ClickEvent) -> bool {
+        event.click_count() > 1 && self.swapped.elapsed() < ASK_SETTLES
+    }
+
+    /// The button beside "Past sessions" while picking: takes every session listed, or drops
+    /// them when all are picked.
+    fn pick_every(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.past_sessions().iter().map(|session| session.id.clone()).collect();
+        pick_all(&mut self.picked, &ids);
+        (self.pick_from, self.pick_ask) = (None, None);
+        cx.notify();
+    }
+
+    /// A click on a past row while picking, or the Shift- or Command-click that starts it.
+    /// Shift takes every row from the one clicked last to this one.
     fn pick(&mut self, id: &str, shift: bool, cx: &mut Context<Self>) {
         (self.rename, self.trash_ask, self.notice, self.pick_ask) = (None, None, None, None);
+        if !self.picking {
+            // The whole list opens, so another row may now be under the pointer.
+            self.swapped = Instant::now();
+        }
+        self.picking = true;
         self.prune_picks();
         if shift {
             let more = {
@@ -737,7 +810,9 @@ impl Root {
         cx.notify();
     }
 
+    /// Ends picking.
     fn drop_picks(&mut self) {
+        self.picking = false;
         self.picked.clear();
         (self.pick_from, self.pick_ask) = (None, None);
     }
@@ -756,7 +831,12 @@ impl Root {
         let changed = listed.len() != self.picked.len();
         self.picked = listed;
         if self.picked.is_empty() {
-            self.drop_picks();
+            // Nothing left to ask about; picking itself goes on until Cancel.
+            self.pick_ask = None;
+        }
+        if changed {
+            // The row a Shift-click would start from may be one of those that left.
+            self.pick_from = None;
         }
         changed
     }
@@ -786,14 +866,17 @@ impl Root {
         cx.notify();
     }
 
-    /// Sits under the list while past sessions are picked: how many, then the one question.
+    /// Sits under the list while picking: how to pick, then how many, then the one question.
     fn pick_bar(&self, count: usize, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let sessions = if count == 1 { "session" } else { "sessions" };
         let (line, quiet, acts) = if self.pick_ask.is_some() {
             (format!("Move {count} {sessions} to the Trash?"), "Keep", "Move")
+        } else if count == 0 {
+            ("Click the sessions to move.".to_owned(), "Cancel", "Move to Trash")
         } else {
             (format!("{count} selected"), "Cancel", "Move to Trash")
         };
+        let waits = self.pick_ask.is_some_and(|asked| asked.elapsed() < ASK_SETTLES);
         div()
             .flex_none()
             .mx(px(8.))
@@ -811,30 +894,44 @@ impl Root {
                     .justify_end()
                     .gap(px(6.))
                     .child(small_button("pick-quiet", quiet, false, t).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
+                        |this, event: &ClickEvent, _, cx| {
+                            if this.stray(event) {
+                                return;
+                            }
                             // Keep goes back to the picked rows; Cancel lets them all go.
                             if this.pick_ask.take().is_none() {
                                 this.drop_picks();
                             }
+                            this.swapped = Instant::now();
                             cx.notify();
                         },
                     )))
-                    .child(small_button("pick-acts", acts, true, t).on_click(cx.listener(
-                        |this, event: &ClickEvent, _, cx| {
-                            // The question lands where the button was: a double-click must
-                            // not answer it.
-                            if event.click_count() > 1 {
-                                return;
-                            }
-                            match this.pick_ask {
-                                None => this.pick_ask = Some(Instant::now()),
-                                // A second press on the same spot right after is not an answer.
-                                Some(asked) if asked.elapsed() < ASK_SETTLES => {}
-                                Some(_) => this.move_picked(cx),
-                            }
-                            cx.notify();
-                        },
-                    ))),
+                    // Dim while it would not answer: with nothing picked, and until the question
+                    // has been up long enough to be read. It stays in place.
+                    .child(div().when(count == 0 || waits, |dim| dim.opacity(0.4)).child(
+                        small_button("pick-acts", acts, true, t)
+                            .when(count == 0, |button| button.cursor_default())
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                match this.pick_ask {
+                                    _ if count == 0 || this.stray(event) => {}
+                                    None => {
+                                        this.pick_ask = Some(Instant::now());
+                                        this.swapped = Instant::now();
+                                        // Draw Move at full strength once it answers.
+                                        cx.spawn(async move |this, cx| {
+                                            cx.background_executor().timer(ASK_SETTLES).await;
+                                            let _ = this.update(cx, |_, cx| cx.notify());
+                                        })
+                                        .detach();
+                                    }
+                                    // The question lands where the button was. On time alone: a
+                                    // click count starts over when the pointer drifts.
+                                    Some(asked) if asked.elapsed() >= ASK_SETTLES => this.move_picked(cx),
+                                    Some(_) => {}
+                                }
+                                cx.notify();
+                            })),
+                    )),
             )
     }
 
@@ -848,6 +945,8 @@ impl Root {
                 self.filter.clear();
                 self.focus_front(window, cx);
             }
+            // Picking never opens a session.
+            "enter" if self.picking => {}
             "enter" => {
                 let first = self.past_sessions().first().map(|session| session.id.clone());
                 if let Some(session_id) = first {
@@ -857,8 +956,8 @@ impl Root {
             _ if type_into(&mut self.filter, keystroke) => {}
             _ => return,
         }
-        // The list just changed: a row picked before may be out of view now.
-        self.drop_picks();
+        // The list just changed: a row picked before that is no longer listed is not picked.
+        self.prune_picks();
         cx.stop_propagation();
         cx.notify();
     }
@@ -975,6 +1074,9 @@ impl Root {
                         .envs(read_input(&self.home).iter().flat_map(|(uid, channel, _)| {
                             [("LISTEN_DEVICE", uid.clone()), ("LISTEN_CHANNEL", channel.to_string())]
                         }))
+                        // The cog menu's switch: while this file is there at Stop, the finished audio also
+                        // goes to AssemblyAI. Always set, so a value Cargo was started with never decides.
+                        .env("LISTEN_ASSEMBLY", assembly_file(&self.home))
                         .stdin(std::process::Stdio::null())
                         .stdout(out.try_clone()?)
                         .stderr(out)
@@ -1073,6 +1175,13 @@ impl Root {
         };
         let now = SystemTime::now();
         let picked = past.iter().filter(|session| self.picked.contains(&session.id)).count();
+        let picking = self.picking;
+        let all = picked > 0 && picked == past.len();
+        // At rest only the newest few. Search looks through all of them, and picking lists all, so
+        // Select all never takes a row that is not in view.
+        let resting = self.filter.is_empty() && !picking;
+        let whole = !resting || self.show_all;
+        let hidden = past.len().saturating_sub(PAST_RECENT);
 
         div()
             .w(px(SIDEBAR_WIDTH))
@@ -1142,7 +1251,45 @@ impl Root {
                         .children(self.tabs.iter().map(|tab| self.tab_row(tab, t, cx))),
                 )
             })
-            .child(section_label("Past sessions", t))
+            .child(
+                // The way into picking several sits beside the list's name; once picking, the
+                // same button takes or drops every session listed.
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .pl(px(20.))
+                    .pr(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child("Past sessions"),
+                    )
+                    .child(div().when(past.is_empty(), |dim| dim.opacity(0.4)).child(
+                        small_button(
+                            "pick-start",
+                            match (picking, all) {
+                                (false, _) => "Select",
+                                (true, false) => "Select all",
+                                (true, true) => "Select none",
+                            },
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if this.stray(event) {
+                                // A double-click on Select only starts picking.
+                            } else if this.picking {
+                                this.pick_every(cx);
+                            } else if !this.past_sessions().is_empty() {
+                                this.start_picking(cx);
+                            }
+                        })),
+                    )),
+            )
             .when_some(self.notice.clone(), |sidebar, notice| {
                 sidebar.child(
                     div()
@@ -1178,26 +1325,54 @@ impl Root {
                         )
                     })
                     .children({
+                        let today = local_date(now);
                         let labels = folder_labels(&past, &self.home);
-                        let mut folder: Option<&Path> = None;
+                        let mut heading = "";
                         let mut rows = Vec::new();
                         for (index, session) in past.into_iter().enumerate() {
-                            if folder != Some(session.last_cwd.as_path()) {
-                                folder = Some(session.last_cwd.as_path());
-                                rows.push(folder_header(labels[session.last_cwd.as_path()].clone(), t));
+                            // A row being named or asked about stays in view past the newest few.
+                            let held = self.trash_ask.as_ref() == Some(&session.id)
+                                || self.rename.as_ref().is_some_and(|r| r.target == Target::Session(session.id.clone()));
+                            if !whole && index >= PAST_RECENT && !held {
+                                continue;
                             }
-                            rows.push(self.past_row(index, session, now, picked > 0, t, cx));
+                            let day = day_name(local_date(session.modified), today);
+                            if whole && self.filter.is_empty() && day != heading {
+                                heading = day;
+                                rows.push(day_header(day, t).into_any_element());
+                            }
+                            rows.push(self.past_row(index, session, labels[session.last_cwd.as_path()].clone(), now, picking, t, cx));
+                        }
+                        if resting && hidden > 0 {
+                            let label = if self.show_all { "Show fewer".to_owned() } else { format!("Show {hidden} more") };
+                            rows.push(
+                                row("past-more", t)
+                                    .text_size(px(13.))
+                                    .text_color(t.text_secondary)
+                                    .hover(move |style| style.bg(t.fill_hover))
+                                    .active(move |style| style.bg(t.fill_pressed))
+                                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                        // The second click of a double-click would undo the first.
+                                        if event.click_count() < 2 {
+                                            this.show_all = !this.show_all;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(label)
+                                    .into_any_element(),
+                            );
                         }
                         rows
                     }),
             )
-            .when(picked > 0, |sidebar| sidebar.child(self.pick_bar(picked, t, cx)))
+            .when(picking, |sidebar| sidebar.child(self.pick_bar(picked, t, cx)))
     }
 
     fn past_row(
         &self,
         index: usize,
         session: &SessionMeta,
+        project: String,
         now: SystemTime,
         picking: bool,
         t: Tokens,
@@ -1237,43 +1412,56 @@ impl Root {
                 )
                 .into_any_element();
         }
+        // A session that stayed in the home folder belongs to no project, so only its age shows.
         let age = when(session.modified, now);
+        let (project, age) = if session.last_cwd == self.home {
+            (String::new(), age)
+        } else {
+            (project, format!(" · {age}"))
+        };
         if picking {
-            // Picking several: a click picks or drops the row, and the marks stay away.
+            // Picking several: a click picks or drops the row, and the marks stay away. The
+            // name makes room for the check mark in front of it.
             let picked = self.picked.contains(&session.id);
             return row(("past", index), t)
                 .pl(px(PAST_INDENT))
+                .relative()
+                .child(
+                    div().absolute().left(px(11.)).top_0().bottom_0().flex().items_center().child(pick_disc(
+                        usize::from(picked),
+                        1,
+                        t,
+                    )),
+                )
                 .when(picked, |row| row.bg(t.fill_selected))
                 .when(!picked, |row| row.hover(move |style| style.bg(t.fill_hover)))
                 .active(move |style| style.bg(t.fill_pressed))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    this.pick(&resume_id, event.modifiers().shift, cx);
+                    if !this.stray(event) {
+                        this.pick(&resume_id, event.modifiers().shift, cx);
+                    }
                 }))
-                .child(row_line(session.title.clone(), FontWeight::NORMAL, if picked { String::new() } else { age }, t))
-                .when(picked, |row| {
-                    row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary))
-                })
+                .child(row_line(session.title.clone(), FontWeight::NORMAL, project, age, t))
                 .into_any_element();
         }
         let group = SharedString::from(format!("past-{index}"));
         let posed = index == 0 && self.pose.as_deref() == Some("marks");
         row(("past", index), t)
-            .pl(px(PAST_INDENT))
             .group(group.clone())
             .relative()
             .when(posed, |row| row.bg(t.fill_hover))
             .hover(move |style| style.bg(t.fill_hover))
             .active(move |style| style.bg(t.fill_pressed))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.modifiers().shift {
-                    // A Shift-click starts picking several to move to the Trash.
-                    this.pick(&resume_id, true, cx);
+                if event.modifiers().shift || event.modifiers().platform {
+                    // A Shift- or Command-click starts picking several, the way Finder does.
+                    this.pick(&resume_id, event.modifiers().shift, cx);
                 } else if event.click_count() < 2 {
                     // The list moves under the pointer: a second click would open another one.
                     this.resume(&resume_id, window, cx);
                 }
             }))
-            .child(row_line(session.title.clone(), FontWeight::NORMAL, age, t))
+            .child(row_line(session.title.clone(), FontWeight::NORMAL, project, age, t))
             .child(row_marks(group, t.fill_hover, posed, t, [
                 mark(("rename-past", index), "rename.svg", t.text_secondary, t).on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
@@ -1366,7 +1554,7 @@ impl Root {
             }))
             .child(div().w(px(8.)).flex_none().flex().justify_center().child(mark))
             .child(
-                div().flex_1().min_w_0().flex().flex_col().child(row_line(tab.title.clone(), weight, state, t)).when_some(
+                div().flex_1().min_w_0().flex().flex_col().child(row_line(tab.title.clone(), weight, state, String::new(), t)).when_some(
                     ask,
                     |text, ask| {
                         text.child(
@@ -1473,6 +1661,10 @@ impl Root {
                     .when((front.is_some() || self.recorder.is_some()) && !self.recording(), |strip| {
                         strip.child(self.record_pill(t, cx))
                     })
+                    // Right of Record, so it does not slide under the pointer when Record leaves.
+                    .when_some(front.filter(|tab| tab.claude.is_some() && tab.state != TabState::Shell), |strip, tab| {
+                        strip.child(self.talk_pill(tab, t, cx))
+                    })
                     .when(front.is_some() || self.recorder.is_some(), |strip| strip.child(self.input_cog(t, cx))),
             )
             .child(
@@ -1519,7 +1711,7 @@ impl Root {
         }
         // Its own small window, since nothing can be drawn over the terminal: right-aligned with the
         // cog at the end of the top strip, just under it.
-        let size = size(px(340.), px(420.));
+        let size = size(px(340.), px(500.));
         let frame = window.bounds();
         let origin = point(frame.origin.x + frame.size.width - px(10.) - size.width, frame.origin.y + px(TOP_STRIP));
         let (home, run_dir, forced_dark) = (self.home.clone(), self.run_dir.clone(), self.forced_dark);
@@ -1555,30 +1747,65 @@ impl Root {
     }
 
     fn record_pill(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("record-pill")
-            .flex_none()
-            .mr(px(4.))
-            .h(px(28.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .rounded(px(8.))
-            .bg(t.fill_hover)
-            .text_size(px(12.))
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .hover(move |style| style.bg(t.fill_selected))
-            .active(move |style| style.bg(t.fill_pressed))
-            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                // The second click of a double-click would stop what the first began.
+        pill("record-pill", "mic.svg", "Record", t).on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+            // The second click of a double-click would stop what the first began.
+            if event.click_count() == 1 {
+                this.toggle_record(cx);
+            }
+        }))
+    }
+
+    /// Talk: Claude Code's own voice call in the session in front, where Claude answers out loud.
+    // shortcut: Claude Code does not tell Cargo when a call ends by itself, so the button can still
+    // say Hang up then. That press gets "Not on a call" and the button is Talk again.
+    fn talk_pill(&self, tab: &Tab, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = tab.id;
+        let off = !can_talk(tab);
+        let called = tab.claude.as_ref().is_some_and(|claude| claude.called);
+        let label = if called { "Hang up" } else { "Talk" };
+        pill("talk-pill", "talk.svg", label, t).when(off, |pill| pill.opacity(0.4).cursor_default()).on_click(
+            cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // The second click of a double-click would hang up on the call the first began.
                 if event.click_count() == 1 {
-                    this.toggle_record(cx);
+                    this.talk(id, window, cx);
                 }
-            }))
-            .child(svg().path("mic.svg").size(px(14.)).text_color(t.text_secondary))
-            .child("Record")
+            }),
+        )
+    }
+
+    fn talk(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id && can_talk(tab)) else {
+            return;
+        };
+        let Some(claude) = &tab.claude else {
+            return;
+        };
+        let command = if claude.called { "/voice hangup" } else { "/voice call" };
+        let terminal = tab.terminal.clone();
+        // Control-S puts away words already at the prompt; Claude Code brings them back after.
+        if !claude.stashed {
+            press_key(terminal.clone(), Keystroke::parse("ctrl-s").unwrap(), window, cx);
+        }
+        press_key(terminal, Keystroke { key_char: Some(command.into()), ..Default::default() }, window, cx);
+        // Return in the same breath as a paste can be read as part of it.
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // A question can have come up since, and another tab can be in front.
+                this.tick(window, cx);
+                let front = this.active == Some(id);
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id && front && can_talk(tab)) else {
+                    return;
+                };
+                let terminal = tab.terminal.clone();
+                if let Some(claude) = &mut tab.claude {
+                    (claude.called, claude.stashed) = (!claude.called, false);
+                }
+                press_key(terminal, Keystroke::parse("enter").unwrap(), window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn terminal_area(&self, front: Option<&Tab>, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -1597,6 +1824,12 @@ impl Root {
                         else {
                             return;
                         };
+                        if event.keystroke.modifiers.control
+                            && event.keystroke.key == "s"
+                            && let Some(claude) = &mut tab.claude
+                        {
+                            claude.stashed = !claude.stashed;
+                        }
                         tab.state = match (&tab.state, event.keystroke.key.as_str()) {
                             (TabState::Working | TabState::NeedsYou(_), "escape") => TabState::Ready,
                             // Return or an option's number answers; arrows and Tab do not.
@@ -1854,6 +2087,28 @@ fn section_label(text: &'static str, t: Tokens) -> impl IntoElement {
         .child(text)
 }
 
+/// A tinted button in the session's header.
+fn pill(id: &'static str, icon: &'static str, label: &'static str, t: Tokens) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .mr(px(4.))
+        .h(px(28.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(t.fill_hover)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(move |style| style.bg(t.fill_selected))
+        .active(move |style| style.bg(t.fill_pressed))
+        .child(svg().path(icon).size(px(14.)).text_color(t.text_secondary))
+        .child(label)
+}
+
 /// The few icons the window uses, drawn for this app and built into it.
 struct Icons;
 
@@ -1868,7 +2123,7 @@ impl AssetSource for Icons {
             "mic.svg" => include_bytes!("icons/mic.svg"),
             "claude.svg" => include_bytes!("icons/claude.svg"),
             "terminal.svg" => include_bytes!("icons/terminal.svg"),
-            "folder.svg" => include_bytes!("icons/folder.svg"),
+            "talk.svg" => include_bytes!("icons/talk.svg"),
             "settings.svg" => include_bytes!("icons/settings.svg"),
             _ => return Ok(None),
         };
@@ -1915,12 +2170,24 @@ fn drop_paths(terminal: Entity<Terminal>, paths: &[PathBuf], window: &mut Window
     if text.is_empty() {
         return;
     }
+    // The terminal takes text only through a key press; one with no key name reaches the
+    // program as a paste, so nothing runs until the person presses Return.
+    press_key(terminal, Keystroke { key_char: Some(text), ..Default::default() }, window, cx);
+}
+
+/// A call starts at Claude's own prompt only; hanging up also works while Claude is busy.
+fn can_talk(tab: &Tab) -> bool {
+    tab.claude.as_ref().is_some_and(|claude| {
+        !claude.asking && (claude.called || matches!(tab.state, TabState::Ready | TabState::Done))
+    })
+}
+
+/// Puts the keyboard in this terminal and presses a key there.
+fn press_key(terminal: Entity<Terminal>, key: Keystroke, window: &mut Window, cx: &mut App) {
     // The window's key listeners belong to views that may be mid-update here: send after.
     window.defer(cx, move |window, cx| {
         terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
-        // The terminal takes text only through a key press; one with no key name reaches the
-        // program as a paste, so nothing runs until the person presses Return.
-        window.dispatch_keystroke(Keystroke { key_char: Some(text), ..Default::default() }, cx);
+        window.dispatch_keystroke(key, cx);
     });
 }
 
@@ -1946,8 +2213,33 @@ fn drop_text(paths: &[PathBuf]) -> String {
     paths.iter().filter_map(escape).collect::<Vec<_>>().join(" ")
 }
 
-/// How long the question "Move n sessions to the Trash?" must be up before Move answers it.
+/// How long the question "Move n sessions to the Trash?" must be up before Move answers it,
+/// and how long after a button changes under the pointer the rest of a double-click is let go.
 const ASK_SETTLES: Duration = Duration::from_millis(800);
+
+/// Picks every id given; when all of them already are, drops them instead.
+fn pick_all(picked: &mut Vec<String>, ids: &[String]) {
+    if ids.iter().all(|id| picked.contains(id)) {
+        picked.retain(|id| !ids.contains(id));
+    } else {
+        for id in ids {
+            if !picked.contains(id) {
+                picked.push(id.clone());
+            }
+        }
+    }
+}
+
+/// The check mark in front of a row or a folder while picking: a quiet disc, solid with a
+/// check when `picked` is all of `of`, solid with a dash when it is only some.
+fn pick_disc(picked: usize, of: usize, t: Tokens) -> Div {
+    let disc = div().size(px(14.)).flex_none().rounded_full().flex().items_center().justify_center();
+    match picked {
+        0 => disc.bg(t.fill_pressed),
+        some if some < of => disc.bg(t.text_primary).child(div().w(px(6.)).h(px(1.5)).rounded_full().bg(t.bg_sidebar)),
+        _ => disc.bg(t.text_primary).child(svg().path("check.svg").size(px(12.)).text_color(t.bg_sidebar)),
+    }
+}
 
 /// The ids from `from` to `to` in list order, both ends included, whichever comes first.
 /// Only `to` when `from` is not in the list.
@@ -2093,6 +2385,10 @@ struct InputMenu {
     inputs: Option<Vec<Input>>,
     /// The device open to its inputs.
     open_device: Option<String>,
+    /// The switch under the inputs: the finished audio also goes to AssemblyAI. On while `assembly_file` exists.
+    assembly: bool,
+    /// `listen --key` found no AssemblyAI key on this Mac, so the switch has nothing to work with.
+    no_key: bool,
     /// `listen --meter` on the input in use, while the window is open; its level lands in `level_file`.
     meter: Option<std::process::Child>,
     level_file: PathBuf,
@@ -2111,6 +2407,8 @@ impl InputMenu {
         focus.focus(window, cx);
         let mut this = Self {
             input: read_input(&home),
+            assembly: assembly_file(&home).exists(),
+            no_key: false,
             home,
             inputs: None,
             open_device: None,
@@ -2151,12 +2449,13 @@ impl InputMenu {
     /// Reads every input off the window's thread: the Mac's audio service can stall (restarting, a
     /// Bluetooth device waking), and the window must not wait on it.
     fn read_inputs(&mut self, cx: &mut Context<Self>) {
-        let read = cx.background_executor().spawn(async { list_inputs() });
+        let read = cx.background_executor().spawn(async { (list_inputs(), has_assembly_key()) });
         cx.spawn(async move |this, cx| {
-            let inputs = read.await;
+            let (inputs, key) = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.open_device = in_use(&inputs, this.input.as_ref()).map(|i| i.uid.clone());
                 this.inputs = Some(inputs);
+                this.no_key = !key;
                 cx.notify();
             });
         })
@@ -2235,6 +2534,22 @@ impl InputMenu {
         self.start_meter();
         cx.notify();
     }
+
+    /// Turns the AssemblyAI switch over. A recording looks at it when it stops.
+    fn toggle_assembly(&mut self, cx: &mut Context<Self>) {
+        let file = assembly_file(&self.home);
+        let saved = if self.assembly {
+            std::fs::remove_file(&file)
+        } else {
+            file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, "on\n"))
+        };
+        // The recorder reads the switch from the file, so a change that was not written was not made.
+        match saved {
+            Ok(()) => self.assembly = !self.assembly,
+            Err(error) => self.problem = Some(format!("That choice was not kept: {error}")),
+        }
+        cx.notify();
+    }
 }
 
 impl Drop for InputMenu {
@@ -2249,6 +2564,7 @@ impl Render for InputMenu {
         let inputs = self.inputs.as_deref().unwrap_or_default();
         let using = in_use(inputs, self.input.as_ref());
         let heard = self.levels.iter().rev().take(5).any(|level| *level > 0.15);
+        let (assembly, no_key) = (self.assembly, self.no_key);
         let mut rows = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let count = inputs.iter().filter(|other| other.uid == input.uid).count();
@@ -2277,7 +2593,7 @@ impl Render for InputMenu {
                                 cx.notify();
                             }
                         }))
-                        .child(row_line(input.device.clone(), FontWeight::MEDIUM, end, t))
+                        .child(row_line(input.device.clone(), FontWeight::MEDIUM, end, String::new(), t))
                         .when(picked, |row| row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary)))
                         .into_any_element(),
                 );
@@ -2291,7 +2607,7 @@ impl Render for InputMenu {
                         .when(!picked, |row| row.hover(move |style| style.bg(t.fill_hover)))
                         .active(move |style| style.bg(t.fill_pressed))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_input(index, cx)))
-                        .child(row_line(input.name.clone(), FontWeight::NORMAL, String::new(), t))
+                        .child(row_line(input.name.clone(), FontWeight::NORMAL, String::new(), String::new(), t))
                         .when(picked, |row| row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary)))
                         .into_any_element(),
                 );
@@ -2372,6 +2688,45 @@ impl Render for InputMenu {
                     })
                     .children(rows),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(16.))
+                    .pt(px(6.))
+                    .pb(px(6.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Transcript"),
+            )
+            .child(
+                // What writes the saved text. With no key it dims and says so; on, it can still be turned off.
+                div().flex_none().px(px(8.)).pb(px(8.)).child(
+                    row("assembly", t)
+                        .when(no_key, |row| row.opacity(0.5))
+                        .when(assembly, |row| row.bg(t.fill_selected))
+                        .when(!assembly && !no_key, |row| row.hover(move |style| style.bg(t.fill_hover)))
+                        .when(assembly || !no_key, |row| {
+                            row.active(move |style| style.bg(t.fill_pressed))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_assembly(cx)))
+                        })
+                        .when(!assembly && no_key, |row| row.cursor_default())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Send to AssemblyAI on Stop"))
+                                .child(div().text_size(px(11.)).text_color(t.text_secondary).child(if no_key {
+                                    "No AssemblyAI key on this Mac."
+                                } else {
+                                    "Its text replaces Apple's. Off, nothing leaves this Mac."
+                                })),
+                        )
+                        .when(assembly, |row| row.child(svg().path("check.svg").size(px(16.)).flex_none().text_color(t.text_primary))),
+                ),
+            )
     }
 }
 
@@ -2405,6 +2760,16 @@ fn parse_inputs(text: &str) -> Vec<Input> {
 /// Where the picked input is kept: device id, input number and its words, a tab between.
 fn input_file(home: &Path) -> PathBuf {
     home.join("Library/Application Support/terminal-beta/input")
+}
+
+/// The AssemblyAI switch: on while this file is there. The recorder looks when a recording stops.
+fn assembly_file(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/terminal-beta/assemblyai")
+}
+
+/// Whether `listen` finds an AssemblyAI key on this Mac (`listen --key`).
+fn has_assembly_key() -> bool {
+    std::process::Command::new(listen_path()).arg("--key").status().is_ok_and(|status| status.success())
 }
 
 fn read_input(home: &Path) -> Option<(String, u32, String)> {
@@ -2448,8 +2813,9 @@ fn row(id: impl Into<ElementId>, _t: Tokens) -> Stateful<Div> {
         .cursor_pointer()
 }
 
-/// One line: the name, and at its end the state or age in the secondary color.
-fn row_line(title: impl Into<SharedString>, weight: FontWeight, end: String, t: Tokens) -> Div {
+/// One line: the name, and at its end the state or project in the secondary color, cut short
+/// when it is long, then `tail` (an age), which never is.
+fn row_line(title: impl Into<SharedString>, weight: FontWeight, end: String, tail: String, t: Tokens) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -2457,28 +2823,48 @@ fn row_line(title: impl Into<SharedString>, weight: FontWeight, end: String, t: 
         .items_center()
         .gap(px(8.))
         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(weight).child(title.into()))
-        .child(div().flex_none().max_w(px(150.)).truncate().text_size(px(11.)).text_color(t.text_secondary).child(end))
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(150.))
+                .flex()
+                .text_size(px(11.))
+                .text_color(t.text_secondary)
+                .child(div().min_w_0().truncate().child(end))
+                .child(div().flex_none().child(tail)),
+        )
 }
 
-/// Past rows start where an open row's name does (after its dot), under their folder's name.
+/// Room in front of a name for its check mark.
 const PAST_INDENT: f32 = 30.0;
 
-/// A folder's name over its past sessions. Not pressable.
-fn folder_header(label: String, t: Tokens) -> AnyElement {
+/// How many past sessions show at rest; the rest open on a press.
+const PAST_RECENT: usize = 5;
+
+/// The day over the past sessions last used on it.
+fn day_header(day: &'static str, t: Tokens) -> Div {
     div()
         .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(6.))
         .px(px(12.))
         .pt(px(10.))
         .pb(px(2.))
-        .text_size(px(12.))
+        .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.text_secondary)
-        .child(svg().path("folder.svg").size(px(12.)).flex_none().text_color(t.text_secondary))
-        .child(div().min_w_0().truncate().child(label))
-        .into_any_element()
+        .child(day)
+}
+
+fn local_date(at: SystemTime) -> jiff::civil::Date {
+    jiff::Timestamp::try_from(at).unwrap_or_default().to_zoned(jiff::tz::TimeZone::system()).date()
+}
+
+fn day_name(then: jiff::civil::Date, today: jiff::civil::Date) -> &'static str {
+    match (today - then).get_days() {
+        ..=0 => "Today",
+        1 => "Yesterday",
+        2..=6 => "Last 7 days",
+        _ => "Older",
+    }
 }
 
 /// A folder by its own name; home is `~`.
@@ -2489,19 +2875,18 @@ fn folder_name(folder: &Path, home: &Path) -> String {
     }
 }
 
-/// Each folder's header: its name, or its whole path when another folder in the list has the same
-/// name; home is `~`.
+/// Each folder's name, or its whole path when another folder in the list has the same name.
 fn folder_labels<'a>(sessions: &[&'a SessionMeta], home: &Path) -> HashMap<&'a Path, String> {
     let folders: HashSet<&Path> = sessions.iter().map(|session| session.last_cwd.as_path()).collect();
-    let name = |folder: &Path| folder.file_name().map(|name| name.to_string_lossy().into_owned());
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for folder in &folders {
+        *names.entry(folder_name(folder, home)).or_default() += 1;
+    }
     folders
-        .iter()
-        .map(|&folder| {
-            let shared = folders.iter().filter(|other| name(other) == name(folder)).count() > 1;
-            let label = match name(folder) {
-                Some(name) if !shared && folder != home => name,
-                _ => display_path(folder, home),
-            };
+        .into_iter()
+        .map(|folder| {
+            let name = folder_name(folder, home);
+            let label = if names[&name] > 1 { display_path(folder, home) } else { name };
             (folder, label)
         })
         .collect()
@@ -2541,6 +2926,24 @@ fn saved_transcript(lines: &[String], home: &Path) -> Option<PathBuf> {
         Some(rest) => home.join(rest),
         None => PathBuf::from(path),
     })
+}
+
+/// Puts the saved file's phrases in the panel in place of the ones heard live: the file names the
+/// speakers, or holds AssemblyAI's text. Same count: phrase for phrase, so the recorder's own lines
+/// (which mic, a warning) stay put. Another count (AssemblyAI's sentences are its own): the saved
+/// phrases go where the first live one was, and the recorder's later lines follow them.
+fn swap_saved(lines: &mut Vec<String>, saved: &str) {
+    let named: Vec<&str> = saved.lines().filter(|line| is_phrase(line)).collect();
+    if named.len() == lines.iter().filter(|line| is_phrase(line)).count() {
+        let heard = lines.iter_mut().filter(|line| is_phrase(line));
+        heard.zip(named).for_each(|(line, name)| *line = name.to_owned());
+    } else if !named.is_empty() {
+        // Nothing heard live: after the recorder's first line (which mic).
+        let first = lines.iter().position(|line| is_phrase(line)).unwrap_or(lines.len().min(1));
+        let after: Vec<String> = lines.drain(first..).filter(|line| !is_phrase(line)).collect();
+        lines.extend(named.into_iter().map(str::to_owned));
+        lines.extend(after);
+    }
 }
 
 /// The lines a recording wrote, blank ones left out. Read whole each tick: an hour of talk is
@@ -2695,6 +3098,32 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_takes_the_saved_lines_whatever_their_count() {
+        let live = || {
+            ["Recording from the mic.", "[0:01] Okay lets wrap", "[0:04] up", "Stopped. Finishing the text...", "Saved."]
+                .map(String::from)
+                .to_vec()
+        };
+        // The same count (speakers named on this Mac): phrase for phrase.
+        let mut lines = live();
+        swap_saved(&mut lines, "[0:01] Speaker 1: Okay lets wrap\n[0:04] Speaker 1: up\n");
+        assert_eq!(lines[1..3], ["[0:01] Speaker 1: Okay lets wrap", "[0:04] Speaker 1: up"]);
+        assert_eq!((lines[0].as_str(), lines.len()), ("Recording from the mic.", 5));
+        // AssemblyAI's sentences, another count: they take the live phrases' place.
+        let mut lines = live();
+        swap_saved(&mut lines, "[0:01] Okay, let's wrap up.\n");
+        assert_eq!(lines, ["Recording from the mic.", "[0:01] Okay, let's wrap up.", "Stopped. Finishing the text...", "Saved."]);
+        // Nothing was heard live: the saved phrases go under the first line.
+        let mut lines = vec!["Recording from the mic.".to_owned(), "Stopped. Finishing the text...".to_owned()];
+        swap_saved(&mut lines, "[0:01] Hello.\n[0:03] Anyone?\n");
+        assert_eq!(lines, ["Recording from the mic.", "[0:01] Hello.", "[0:03] Anyone?", "Stopped. Finishing the text..."]);
+        // A saved file with no phrases leaves the live ones.
+        let mut lines = live();
+        swap_saved(&mut lines, "");
+        assert_eq!(lines, live());
+    }
+
+    #[test]
     fn the_saved_transcript_is_found_from_the_recorders_last_line() {
         let home = Path::new("/Users/me");
         let lines = ["[0:02] Hello.", "Saved to ~/Desktop/Recordings/2026-12-15 7.52.10 AM.txt, audio beside it."]
@@ -2725,6 +3154,20 @@ mod tests {
         // A name with a line break would press Return: it is not typed.
         let breaks = [PathBuf::from("/tmp/a\n~/run.sh"), PathBuf::from("/tmp/b")];
         assert_eq!(drop_text(&breaks), "/tmp/b");
+    }
+
+    #[test]
+    fn select_all_takes_every_row_and_a_second_press_drops_them() {
+        let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let mut picked = ids(&["b", "x"]);
+        pick_all(&mut picked, &ids(&["a", "b", "c"]));
+        assert_eq!(picked, ["b", "x", "a", "c"]);
+        // All of them picked already: they go, and a pick outside the list stays.
+        pick_all(&mut picked, &ids(&["a", "b", "c"]));
+        assert_eq!(picked, ["x"]);
+        // An empty list picks nothing and drops nothing.
+        pick_all(&mut picked, &[]);
+        assert_eq!(picked, ["x"]);
     }
 
     #[test]
@@ -2759,7 +3202,14 @@ mod tests {
     }
 
     #[test]
-    fn folders_are_named_short_unless_two_share_a_name() {
+    fn a_folder_goes_by_its_own_name() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(folder_name(Path::new("/Users/someone/Desktop/terminal-beta"), home), "terminal-beta");
+        assert_eq!(folder_name(home, home), "~");
+    }
+
+    #[test]
+    fn two_folders_with_one_name_show_their_paths() {
         let home = Path::new("/Users/someone");
         let at = |dir: &str| SessionMeta {
             id: dir.into(),
@@ -2770,14 +3220,25 @@ mod tests {
             last_cwd: PathBuf::from(dir),
             modified: SystemTime::UNIX_EPOCH,
         };
-        let (a, b, c, d) = (at("/Users/someone/code/site"), at("/Users/someone/old/site"), at("/Users/someone/recipes"), at("/Users/someone"));
-        let labels = folder_labels(&[&a, &b, &c, &d], home);
+        let (a, b, c) = (at("/Users/someone/code/site"), at("/Users/someone/old/site"), at("/Users/someone/recipes"));
+        let labels = folder_labels(&[&a, &b, &c], home);
         assert_eq!(labels[Path::new("/Users/someone/code/site")], "~/code/site");
         assert_eq!(labels[Path::new("/Users/someone/old/site")], "~/old/site");
         assert_eq!(labels[Path::new("/Users/someone/recipes")], "recipes");
-        assert_eq!(labels[Path::new("/Users/someone")], "~");
-        assert_eq!(folder_name(Path::new("/Users/someone/Desktop/terminal-beta"), home), "terminal-beta");
-        assert_eq!(folder_name(home, home), "~");
+    }
+
+    #[test]
+    fn past_sessions_fall_under_the_day_they_were_last_used() {
+        let today = jiff::civil::date(2027, 1, 1);
+        let name = |year, month, day| day_name(jiff::civil::date(year, month, day), today);
+        assert_eq!(name(2027, 1, 1), "Today");
+        assert_eq!(name(2026, 12, 31), "Yesterday");
+        assert_eq!(name(2026, 12, 30), "Last 7 days");
+        assert_eq!(name(2026, 12, 26), "Last 7 days");
+        assert_eq!(name(2026, 12, 25), "Older");
+        assert_eq!(name(2025, 12, 31), "Older");
+        // A clock set back: still today, never a day that has not come.
+        assert_eq!(name(2027, 1, 2), "Today");
     }
 
     #[test]

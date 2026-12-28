@@ -6,9 +6,12 @@
 //   listen FILE...   writes FILE.txt beside each audio file, such as a phone recording
 //   listen --inputs  lists every input the Mac can record from, for Cargo's input menu
 //   listen --meter   writes what the input hears to LISTEN_LEVEL ten times a second, recording nothing
+//   listen --key     exits 0 when there is an AssemblyAI key on this Mac
 //   (LISTEN_DEVICE and LISTEN_CHANNEL, set by Cargo, pick the device and its input; the Mac's default otherwise)
 // When more than one voice is heard, each saved line says who: `[0:09] Speaker 2: ...` (FluidAudio,
 // on this Mac; Apple's speech framework cannot tell voices apart).
+// With LISTEN_ASSEMBLY (the switch in Cargo's cog menu, or `LISTEN_ASSEMBLY=1 listen FILE`) the finished
+// audio is also sent to AssemblyAI, and its text is what the .txt keeps. Without it nothing leaves this Mac.
 import AVFoundation
 import CoreAudio
 import FluidAudio
@@ -170,6 +173,118 @@ func withSpeakers(_ phrases: [Phrase], audio: URL) async -> [String]? {
     }
 }
 
+/// AssemblyAI's key: ASSEMBLYAI_API_KEY, else the file `assemblyai-key` in Cargo's Application Support
+/// folder (an app opened from Finder sees no shell variables), else the one Cue, a dictation app, keeps.
+func assemblyKey() -> String? {
+    let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+    let cue = (try? Data(contentsOf: support.appendingPathComponent("Cue/keys.json")))
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let key = ProcessInfo.processInfo.environment["ASSEMBLYAI_API_KEY"]
+        ?? (try? String(contentsOf: support.appendingPathComponent("terminal-beta/assemblyai-key"), encoding: .utf8))
+        ?? cue?["assemblyai"] as? String
+    return key.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+}
+
+/// LISTEN_ASSEMBLY asks for AssemblyAI: `1`, or the path of Cargo's switch file, on while that file is
+/// there. Looked at when the recording stops, so the switch can be turned over while it records.
+func assemblyWanted() -> Bool {
+    guard let ask = ProcessInfo.processInfo.environment["LISTEN_ASSEMBLY"] else { return false }
+    return ask == "1" || FileManager.default.fileExists(atPath: ask)
+}
+
+/// AssemblyAI's sentences as saved lines, shaped like Apple's: `[0:09] Speaker 2: ...`, the name only
+/// when more than one voice was heard, voices numbered in the order they first speak.
+func assemblyLines(_ sentences: [[String: Any]]) -> [String] {
+    var number: [String: Int] = [:]
+    for sentence in sentences {
+        if let voice = sentence["speaker"] as? String, number[voice] == nil { number[voice] = number.count + 1 }
+    }
+    return sentences.compactMap { sentence in
+        guard let text = sentence["text"] as? String, let start = sentence["start"] as? Double else { return nil }
+        let who = number.count > 1 ? (sentence["speaker"] as? String).flatMap { number[$0] }.map { "Speaker \($0): " } : nil
+        return "\(clock(start / 1000)) \(who ?? "")\(text)"
+    }
+}
+
+/// An answer AssemblyAI itself gave (a refused key, a recording it could not read), as opposed to a
+/// connection that dropped.
+let assemblyRefusal = "AssemblyAI"
+
+/// Asks for transcript `id` every `seconds` until it is done, for half an hour at most, then gives its
+/// lines: nil when it heard no words or is still working. A dropped connection while it works is not
+/// an answer, so it asks again; AssemblyAI's own refusal ends it.
+func assemblyLines(of id: String, every seconds: Double, call: (String) async throws -> [String: Any]) async throws -> [String]? {
+    let deadline = Date().addingTimeInterval(1800)
+    while Date() < deadline {
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        do {
+            guard try await call("transcript/\(id)")["status"] as? String == "completed" else { continue }
+            let lines = assemblyLines(try await call("transcript/\(id)/sentences")["sentences"] as? [[String: Any]] ?? [])
+            if lines.isEmpty { print("AssemblyAI heard no words in this, so the text is Apple's.") }
+            return lines.isEmpty ? nil : lines
+        } catch let error as NSError where error.domain != assemblyRefusal {
+            continue
+        }
+    }
+    print("AssemblyAI is still working after half an hour, so the text is Apple's.")
+    return nil
+}
+
+/// The recording as AssemblyAI's newest model hears it, when LISTEN_ASSEMBLY asks for it. The audio is
+/// sent to AssemblyAI and deleted there once its text is here. nil, with the reason printed, when
+/// there is no key or no answer: the lines heard on this Mac stand.
+func assembly(audio: URL) async -> [String]? {
+    guard assemblyWanted() else { return nil }
+    guard let key = assemblyKey() else {
+        print("No AssemblyAI key on this Mac, so the text is Apple's.")
+        return nil
+    }
+    func call(_ path: String, method: String = "GET", json: [String: Any]? = nil, file: URL? = nil) async throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/" + path)!)
+        request.setValue(key, forHTTPHeaderField: "Authorization")
+        request.httpMethod = json == nil && file == nil ? method : "POST"
+        let (data, response): (Data, URLResponse)
+        if let file {
+            (data, response) = try await URLSession.shared.upload(for: request, fromFile: file)
+        } else {
+            if let json {
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: json)
+            }
+            (data, response) = try await URLSession.shared.data(for: request)
+        }
+        // Busy or down for a moment is not a refusal: the wait for the text asks again.
+        if let status = (response as? HTTPURLResponse)?.statusCode, status == 429 || status >= 500 { throw URLError(.badServerResponse) }
+        let answer = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        // A refused key, a bad request and a recording it could not read all come back as `error`.
+        if let error = answer["error"] as? String { throw NSError(domain: assemblyRefusal, code: 0, userInfo: [NSLocalizedDescriptionKey: error]) }
+        return answer
+    }
+    print("Sending the audio to AssemblyAI for its text...")
+    do {
+        let upload = try await call("upload", file: audio)
+        let job = try await call("transcript", json: ["audio_url": upload["upload_url"] ?? "",
+                                                      "speech_models": ["assemblyai-stt-3-7"], "speaker_labels": true])
+        guard let id = job["id"] as? String else { throw URLError(.badServerResponse) }
+        // An hour of talk comes back in a minute or two.
+        var (lines, failure): ([String]?, Error?) = (nil, nil)
+        do { lines = try await assemblyLines(of: id, every: 3) { try await call($0) } } catch { failure = error }
+        // Its text is on this Mac now, or never will be: the audio and the transcript come off AssemblyAI.
+        _ = try? await call("transcript/\(id)", method: "DELETE")
+        if let failure { throw failure }
+        return lines
+    } catch {
+        print("AssemblyAI did not answer (\(error.localizedDescription)), so the text is Apple's.")
+    }
+    return nil
+}
+
+/// The lines to save in place of the ones heard live: AssemblyAI's when asked for, else Apple's with the voices named.
+func finalLines(_ phrases: [Phrase], audio: URL) async -> [String]? {
+    if let lines = await assembly(audio: audio) { return lines }
+    return await withSpeakers(phrases, audio: audio)
+}
+
 func transcribe(files: [String]) async -> Int32 {
     var failed: Int32 = 0
     for path in files {
@@ -187,7 +302,7 @@ func transcribe(files: [String]) async -> Int32 {
                 transcriber.feed(buffer)
             }
             await transcriber.finish()
-            if let named = await withSpeakers(transcriber.phrases, audio: url) { lines = named }
+            if let named = await finalLines(transcriber.phrases, audio: url) { lines = named }
             try (lines.joined(separator: "\n") + "\n").write(to: out, atomically: true, encoding: .utf8)
             print("Saved \(out.path)\n")
         } catch {
@@ -506,7 +621,7 @@ func record() async {
                 await transcriber.finish()
                 try? text.close()
                 // Written whole and swapped in, so a failure leaves the lines heard live.
-                if let named = await withSpeakers(transcriber.phrases, audio: audioURL) {
+                if let named = await finalLines(transcriber.phrases, audio: audioURL) {
                     try? (named.joined(separator: "\n") + "\n").write(to: textURL, atomically: true, encoding: .utf8)
                 }
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -547,8 +662,9 @@ func record() async {
     keep.append(engine)
 }
 
-/// `listen --selftest`: two recordings in one second get two names; 192 kHz input lands in a 48 kHz file.
-func selftest() -> Int32 {
+/// `listen --selftest`: two recordings in one second get two names; 192 kHz input lands in a 48 kHz file;
+/// AssemblyAI's sentences become saved lines.
+func selftest() async -> Int32 {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("listen-selftest-\(getpid())")
     defer { try? FileManager.default.removeItem(at: folder) }
     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -572,15 +688,36 @@ func selftest() -> Int32 {
         frames = (try? AVAudioFile(forReading: url).length) ?? -1
     }
     print("192 kHz in, file holds \(frames) frames at 48 kHz")
+    let answer = Data(#"[{"text":"Okay.","start":900,"speaker":"B"},{"text":"Agreed.","start":3729000,"speaker":"A"},{"text":"Hm.","start":3730000,"speaker":null}]"#.utf8)
+    let sentences = (try? JSONSerialization.jsonObject(with: answer)) as? [[String: Any]] ?? []
+    let lines = assemblyLines(sentences) + assemblyLines(Array(sentences.prefix(1)))
+    print("AssemblyAI lines: \(lines)")
+    // The wait for the text: a dropped connection, then "still working", then done. A refusal ends it.
+    var asked: [String] = []
+    let waited = try? await assemblyLines(of: "x", every: 0) { path in
+        asked.append(path)
+        switch asked.count {
+        case 1: throw URLError(.networkConnectionLost)
+        case 2: return ["status": "processing"]
+        case 3: return ["status": "completed"]
+        default: return ["sentences": Array(sentences.prefix(1))]
+        }
+    }
+    var refused = false
+    do { _ = try await assemblyLines(of: "x", every: 0) { _ in throw NSError(domain: assemblyRefusal, code: 0) } } catch { refused = true }
+    print("waited through \(asked.count) asks: \(waited.flatMap { $0 } ?? []); a refusal ends it: \(refused)")
     let pass = first == "same second" && second == "same second (2)" && frames > 40000
+        && lines == ["[0:00] Speaker 1: Okay.", "[1:02:09] Speaker 2: Agreed.", "[1:02:10] Hm.", "[0:00] Okay."]
+        && waited == ["[0:00] Okay."] && asked == ["transcript/x", "transcript/x", "transcript/x", "transcript/x/sentences"] && refused
     print(pass ? "PASS" : "FAIL")
     return pass ? 0 : 1
 }
 
 let files = Array(CommandLine.arguments.dropFirst())
-if files == ["--selftest"] { exit(selftest()) }
 if files == ["--inputs"] { exit(listInputs()) }
+if files == ["--key"] { exit(assemblyKey() == nil ? 1 : 0) }
 Task {
+    if files == ["--selftest"] { exit(await selftest()) }
     if files == ["--meter"] { await meter() } else if files.isEmpty { await record() } else { exit(await transcribe(files: files)) }
 }
 dispatchMain()

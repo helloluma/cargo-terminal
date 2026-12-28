@@ -103,6 +103,19 @@ pub fn next_state(event: &serde_json::Value, current: &TabState) -> Option<TabSt
     (next != *current && !(waiting(&next) && waiting(current))).then_some(next)
 }
 
+/// Whether a question may still be on screen after this event, where a typed Return would answer it.
+/// Strict on purpose: several can wait at once and one can have several parts, so neither a key in
+/// the tab nor a finished tool ends it, only the end of the turn.
+pub fn still_asking(event: &serde_json::Value, state: &TabState, asking: bool) -> bool {
+    let text = |key: &str| event.get(key).and_then(|value| value.as_str());
+    match text("hook_event_name") {
+        Some("Stop" | "SessionEnd" | CLAUDE_EXIT) => false,
+        Some("SessionStart") if text("source") != Some("compact") => false,
+        Some("Notification") if text("notification_type") == Some("idle_prompt") => false,
+        _ => asking || matches!(state, TabState::NeedsYou(_)),
+    }
+}
+
 /// The Claude Code session the event came from.
 pub fn session_id(event: &serde_json::Value) -> Option<String> {
     Some(event.get("session_id")?.as_str()?.to_owned())
@@ -218,5 +231,21 @@ mod tests {
         file.write_all(b"{\"e\":\"\xE2\x94\n{\"f\":6}\n").unwrap();
         assert_eq!(tail.read_new(), vec![event(r#"{"f":6}"#)]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_question_is_over_only_at_the_end_of_the_turn() {
+        let event = |name: &str| serde_json::json!({ "hook_event_name": name });
+        let ask = TabState::NeedsYou("Wants to use Bash".into());
+        assert!(still_asking(&event("PermissionRequest"), &ask, false));
+        // One of two questions was answered and its tool ran: the other is still up.
+        assert!(still_asking(&event("PostToolUse"), &TabState::Working, true));
+        assert!(still_asking(&serde_json::json!({ "hook_event_name": "SessionStart", "source": "compact" }), &TabState::Working, true));
+        assert!(!still_asking(&event("Stop"), &TabState::Done, true));
+        // Refused: no Stop comes, only the notice that Claude is back at its prompt.
+        let idle = serde_json::json!({ "hook_event_name": "Notification", "notification_type": "idle_prompt" });
+        assert!(!still_asking(&idle, &TabState::Ready, true));
+        // A new tab counts as asking (the folder trust question) until its session starts.
+        assert!(!still_asking(&serde_json::json!({ "hook_event_name": "SessionStart", "source": "startup" }), &TabState::Ready, true));
     }
 }

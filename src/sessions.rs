@@ -150,9 +150,8 @@ pub fn rename(session_file: &Path, title: &str) -> std::io::Result<()> {
 
 /// Moves a session's file, and the folder of side files next to it, to the Trash. The
 /// error is a line for the person.
-// shortcut: a session open elsewhere but quiet for two minutes is not caught, and what Claude
-// Code keeps outside the projects folder (file history, to-dos) stays; handle both if
-// deleting ever becomes more than tidying up.
+// shortcut: what Claude Code keeps outside the projects folder (file history, to-dos) stays;
+// handle it if deleting ever becomes more than tidying up.
 pub fn trash(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
     trash_all(projects_dir, &[session_file]).pop().map_or(Ok(()), Err)
 }
@@ -161,8 +160,9 @@ pub fn trash(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
 pub fn trash_all(projects_dir: &Path, session_files: &[&Path]) -> Vec<String> {
     let mut stayed = Vec::new();
     let mut going = Vec::new();
+    let open = open_sessions(projects_dir);
     for file in session_files {
-        match may_go(projects_dir, file) {
+        match may_go(projects_dir, file, &open) {
             Ok(()) => {
                 going.push(file.to_path_buf());
                 going.extend(Some(file.with_extension("")).filter(|side_files| side_files.is_dir()));
@@ -181,7 +181,25 @@ pub fn trash_all(projects_dir: &Path, session_files: &[&Path]) -> Vec<String> {
     stayed
 }
 
-fn may_go(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
+/// Ids of the sessions a running Claude Code has open, in any terminal. It keeps one small
+/// file per process in `sessions`, beside the projects folder, with its `pid` and `sessionId`.
+fn open_sessions(projects_dir: &Path) -> Vec<String> {
+    let files = projects_dir.parent().and_then(|claude| std::fs::read_dir(claude.join("sessions")).ok());
+    let open = |file: std::fs::DirEntry| {
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok()?;
+        let pid = record.get("pid")?.as_u64().filter(|pid| *pid > 0)?;
+        // A file left behind by a process that has gone holds nothing.
+        let running = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        record.get("sessionId")?.as_str().filter(|_| running).map(str::to_owned)
+    };
+    files.into_iter().flatten().flatten().filter_map(open).collect()
+}
+
+fn may_go(projects_dir: &Path, session_file: &Path, open: &[String]) -> Result<(), String> {
     let saved = session_file.parent().and_then(Path::parent) == Some(projects_dir)
         && session_file.extension().is_some_and(|ext| ext == "jsonl");
     let age = session_file.metadata().and_then(|meta| meta.modified()).ok().filter(|_| saved);
@@ -191,6 +209,10 @@ fn may_go(projects_dir: &Path, session_file: &Path) -> Result<(), String> {
     if age < IN_USE {
         // Claude Code keeps writing to a session it has open; moving it would split it.
         return Err("That session was in use a moment ago, so it stays.".to_owned());
+    }
+    // One sitting quiet at its prompt in another terminal is open all the same.
+    if session_file.file_stem().and_then(|id| id.to_str()).is_some_and(|id| open.iter().any(|open| open == id)) {
+        return Err("That session is open in another window, so it stays.".to_owned());
     }
     Ok(())
 }
@@ -287,6 +309,34 @@ mod tests {
         // Several at once: each one that may not go is named, and nothing is moved.
         assert_eq!(trash_all(projects, &[&fresh, &dir.join("notes.txt")]).len(), 2);
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn a_session_a_running_claude_has_open_stays_however_quiet() {
+        // Its own folder a level down, so the `sessions` folder beside it is this test's too.
+        let dir = project_dir("open").join("projects").join("-Users-someone");
+        std::fs::create_dir_all(&dir).unwrap();
+        let projects = dir.parent().unwrap();
+        let quiet = dir.join("quiet-1.jsonl");
+        std::fs::write(&quiet, "{}\n").unwrap();
+        let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+        File::options().append(true).open(&quiet).unwrap().set_modified(hour_ago).unwrap();
+        assert_eq!(may_go(projects, &quiet, &open_sessions(projects)), Ok(()));
+
+        // This test's own process stands in for a running Claude Code.
+        let records = projects.parent().unwrap().join("sessions");
+        std::fs::create_dir_all(&records).unwrap();
+        let record = |pid: u32| format!(r#"{{"pid":{pid},"sessionId":"quiet-1","status":"idle"}}"#);
+        std::fs::write(records.join("here.json"), record(std::process::id())).unwrap();
+        assert_eq!(open_sessions(projects), ["quiet-1"]);
+        assert!(trash(projects, &quiet).unwrap_err().contains("open in another window"));
+        assert!(quiet.exists());
+
+        // A record left behind by a process that has gone holds nothing.
+        let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        gone.wait().unwrap();
+        std::fs::write(records.join("here.json"), record(gone.id())).unwrap();
+        assert!(open_sessions(projects).is_empty());
     }
 
     #[test]

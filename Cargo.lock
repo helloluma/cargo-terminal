@@ -4619,10 +4619,12 @@ dependencies = [
 name = "terminal-beta"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "gpui",
  "gpui-libghostty",
  "gpui_platform",
  "jiff",
+ "objc2 0.6.5",
  "serde_json",
 ]
 

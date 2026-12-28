@@ -9,3 +9,8 @@ gpui-libghostty = "0.4.1"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 jiff = "0.2"
 serde_json = "1"
+
+# Already in the build through gpui's Mac platform: used to take emails dragged from Mail.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
