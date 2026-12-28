@@ -553,7 +553,7 @@ func call(in claude: pid_t) {
     var process: AudioObjectID?
     var pid: pid_t = 0
     var device: String?
-    var spoken: Float = 0 // a stale read only moves a bar
+    var spoken: Float = 0 // read and written on the main queue only
     var stopHearing: (() -> Void)?
     var hearsClaude = false // true also while macOS asks
     var asked = 0 // the tick Claude's side was last tried
@@ -588,7 +588,7 @@ func call(in claude: pid_t) {
                 // Its own queue: macOS asks once whether Cargo may hear another app's sound, and this can wait
                 // for the answer. Refused, Claude's bars stay still and the rest goes on.
                 DispatchQueue.global().async {
-                    let stop = hear(live) { spoken = max(spoken, $0) }
+                    let stop = hear(live) { peak in DispatchQueue.main.async { spoken = max(spoken, peak) } }
                     DispatchQueue.main.async {
                         if this(live) { (stopHearing, hearsClaude) = (stop, stop != nil) } else { stop?() }
                     }
