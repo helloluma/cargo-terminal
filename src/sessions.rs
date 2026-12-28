@@ -26,8 +26,9 @@ pub struct SessionMeta {
 const TAIL_BYTES: u64 = 512 * 1024;
 const TITLE_MARK: &str = "\"type\":\"ai-title\"";
 const NAME_MARK: &str = "\"type\":\"custom-title\"";
-/// A session written to this recently is taken to be open somewhere.
-const IN_USE: Duration = Duration::from_secs(120);
+/// A session written to this recently may still be closing. One that is open is found by its
+/// process (`open_sessions`), so this stays short: a session just closed can go right away.
+const IN_USE: Duration = Duration::from_secs(10);
 const CWD_MARK: &str = "\"cwd\":\"";
 
 /// Scans every project folder. Session files are large (median 5 MB here), so run this off
@@ -181,12 +182,31 @@ pub fn trash_all(projects_dir: &Path, session_files: &[&Path]) -> Vec<String> {
     stayed
 }
 
-/// Ids of the sessions a running Claude Code has open, in any terminal. It keeps one small
-/// file per process in `sessions`, beside the projects folder, with its `pid` and `sessionId`.
+/// Ids of the sessions a running Claude Code has open, in any terminal.
 fn open_sessions(projects_dir: &Path) -> Vec<String> {
+    running(projects_dir).into_iter().map(|(_, id)| id).collect()
+}
+
+/// The process id of the Claude Code a tab started: the one whose command names the tab's settings
+/// file. Not found by session id, since the same session can be open in another terminal too.
+pub fn process_of(projects_dir: &Path, settings: &Path) -> Option<u64> {
+    running(projects_dir).into_iter().map(|(pid, _)| pid).find(|pid| {
+        let ps = std::process::Command::new("/bin/ps").args(["-ww", "-o", "command=", "-p", &pid.to_string()]).output();
+        ps.is_ok_and(|ps| String::from_utf8_lossy(&ps.stdout).contains(&*settings.to_string_lossy()))
+    })
+}
+
+/// Each running Claude Code's process id and session id. It keeps one small file per process in
+/// `sessions`, beside the projects folder, with its `pid` and `sessionId`.
+fn running(projects_dir: &Path) -> Vec<(u64, String)> {
     let files = projects_dir.parent().and_then(|claude| std::fs::read_dir(claude.join("sessions")).ok());
     let open = |file: std::fs::DirEntry| {
-        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok()?;
+        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(file.path()).ok()?).ok();
+        // Read again a moment later: Claude Code may be in the middle of writing it.
+        let record = read().or_else(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            read()
+        })?;
         let pid = record.get("pid")?.as_u64().filter(|pid| *pid > 0)?;
         // A file left behind by a process that has gone holds nothing.
         let running = std::process::Command::new("/bin/kill")
@@ -194,7 +214,7 @@ fn open_sessions(projects_dir: &Path) -> Vec<String> {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success());
-        record.get("sessionId")?.as_str().filter(|_| running).map(str::to_owned)
+        record.get("sessionId")?.as_str().filter(|_| running).map(|id| (pid, id.to_owned()))
     };
     files.into_iter().flatten().flatten().filter_map(open).collect()
 }
@@ -301,6 +321,12 @@ mod tests {
         let projects = dir.parent().unwrap();
         assert!(trash(projects, &fresh).unwrap_err().contains("in use"));
         assert!(fresh.exists());
+        // Closed half a minute ago and open nowhere: it may go.
+        let closed = dir.join("closed.jsonl");
+        std::fs::write(&closed, "{}\n").unwrap();
+        let earlier = SystemTime::now() - Duration::from_secs(30);
+        File::options().append(true).open(&closed).unwrap().set_modified(earlier).unwrap();
+        assert_eq!(may_go(projects, &closed, &[]), Ok(()));
         // Not a session file, and not inside the projects folder.
         std::fs::write(dir.join("notes.txt"), "keep").unwrap();
         assert!(trash(projects, &dir.join("notes.txt")).is_err());
@@ -329,6 +355,25 @@ mod tests {
         let record = |pid: u32| format!(r#"{{"pid":{pid},"sessionId":"quiet-1","status":"idle"}}"#);
         std::fs::write(records.join("here.json"), record(std::process::id())).unwrap();
         assert_eq!(open_sessions(projects), ["quiet-1"]);
+        // Caught half-written, the record is read again.
+        std::fs::write(records.join("here.json"), "{\"pid\":").unwrap();
+        let (path, whole) = (records.join("here.json"), record(std::process::id()));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            std::fs::write(path, whole).unwrap();
+        });
+        assert_eq!(open_sessions(projects), ["quiet-1"]);
+        writer.join().unwrap();
+        // The same session open twice: the one whose command names this tab's settings file.
+        let mut other = std::process::Command::new("/bin/sleep").arg("61.25").spawn().unwrap();
+        std::fs::write(records.join("there.json"), record(other.id())).unwrap();
+        assert_eq!(process_of(projects, Path::new("61.25")), Some(other.id().into()));
+        let own = std::env::current_exe().unwrap();
+        assert_eq!(process_of(projects, Path::new(own.file_name().unwrap())), Some(std::process::id().into()));
+        assert_eq!(process_of(projects, Path::new("no-such-settings.json")), None);
+        std::fs::remove_file(records.join("there.json")).unwrap();
+        other.kill().unwrap();
+        other.wait().unwrap();
         assert!(trash(projects, &quiet).unwrap_err().contains("open in another window"));
         assert!(quiet.exists());
 

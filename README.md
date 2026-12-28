@@ -21,7 +21,9 @@ It is also a plain terminal. New shell opens your login shell, and anything that
 
 ## Talk instead of typing
 
-Press Talk in a Claude session's header and speak. Claude answers out loud and works in that same session. Press Hang up to end the call. This is Claude Code's own voice call (`/voice call`): it needs a Claude.ai sign-in, and the audio goes to Anthropic. Answer permission questions on screen. Cargo only types the command for you.
+Press Talk in a Claude session's header and speak. Claude answers out loud and works in that same session. Press Hang up to end the call. A bar under the terminal shows the call: who is talking, the sound of both sides, and how long it has run; macOS asks once for permission to hear Claude's side, and nothing is recorded. This is Claude Code's own voice call (`/voice call`): it needs a Claude.ai sign-in, and the audio goes to Anthropic. Answer permission questions on screen. Cargo only types the command for you.
+
+![A call: who is talking and for how long, the sound of both sides, and Hang up, in a bar under the terminal](docs/talk.png)
 
 ## Record what is said
 
@@ -44,7 +46,7 @@ It is the terminal I open every day to run Claude Code. It helps me do three thi
 - **Ghostty's terminal engine.** The terminal itself is libghostty, the engine inside [Ghostty](https://ghostty.org), so text, speed and keys behave the way they do there. Cargo reads your Ghostty font and key settings if you have them.
 - **GPUI**, the interface toolkit from the Zed editor, draws the window and the sidebar.
 - **Apple's speech engine** (SpeechAnalyzer, new in macOS 26) for Record, with [FluidAudio](https://github.com/FluidInference/FluidAudio) to tell voices apart, and AssemblyAI's API when its switch is on. The recorder is a small Swift program, `listen`, built into the app.
-- **Rust** for the rest, about 3,500 lines.
+- **Rust** for the rest, about 4,600 lines.
 - **Claude Code's own hooks and session files.** The live state and the session list come from there.
 
 ## Install

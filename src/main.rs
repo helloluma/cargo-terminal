@@ -14,8 +14,8 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AssetSource, Bounds, ClickEvent, Context, Div,
     DragMoveEvent, ElementId, Entity, ExternalPaths, FileDropEvent, FocusHandle, FontWeight,
     KeyBinding, KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
-    Rgba, ScrollHandle, SharedString, Stateful, Subscription, Svg, TitlebarOptions, Window, WindowBounds, WindowKind,
-    WindowHandle, WindowOptions, actions, div, linear_color_stop, linear_gradient, point, prelude::*,
+    Rgba, ScrollHandle, SharedString, Stateful, Subscription, Svg, TitlebarOptions, Transformation, Window, WindowBounds, WindowKind,
+    WindowHandle, WindowOptions, actions, div, linear_color_stop, linear_gradient, percentage, point, prelude::*,
     pulsating_between, px, size, svg,
 };
 use gpui_libghostty::{ClipboardOperation, TerminalConfiguration, TerminalOptions};
@@ -91,8 +91,97 @@ struct ClaudeTab {
     asking: bool,
     /// The person put a draft away with Control-S, and a second one would bring it back.
     stashed: bool,
-    /// Talk started a voice call here and has not hung up. The call can also end by itself.
-    called: bool,
+    /// The voice call Talk started here, until Hang up or until it ends by itself. Read it through
+    /// `on_call`: one that never connected stays here in case it still does.
+    call: Option<Call>,
+}
+
+impl ClaudeTab {
+    fn on_call(&self) -> Option<&Call> {
+        self.call.as_ref().filter(|call| !call.given_up())
+    }
+}
+
+/// How many levels a call keeps, one bar each: about five seconds.
+const CALL_BARS: usize = 48;
+
+/// A voice call: how loud each side is, for the bar under the terminal.
+struct Call {
+    /// `listen --call`, which follows the call's sound and leaves with 0 when the call is over.
+    /// None once it could not go on: the bars go, and only the press ends the call here.
+    meter: Option<std::process::Child>,
+    level_file: PathBuf,
+    you: VecDeque<f32>,
+    claude: VecDeque<f32>,
+    /// The call is connected, not only asked for.
+    live: bool,
+    started: Instant,
+    /// Seconds the clock shows.
+    shown: u64,
+}
+
+impl Call {
+    /// `claude` is the process id of the Claude Code session the call is in.
+    fn start(claude: Option<u64>, level_file: PathBuf, input: Option<(String, u32, String)>) -> Self {
+        let _ = std::fs::remove_file(&level_file);
+        let meter = claude.and_then(|claude| {
+            std::process::Command::new(listen_path())
+                .args(["--call", &claude.to_string()])
+                .env("LISTEN_LEVEL", &level_file)
+                .envs(input.iter().flat_map(|(uid, channel, _)| {
+                    [("LISTEN_DEVICE", uid.clone()), ("LISTEN_CHANNEL", channel.to_string())]
+                }))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()
+        });
+        let quiet = VecDeque::from([0.; CALL_BARS]);
+        Self { meter, level_file, you: quiet.clone(), claude: quiet, live: false, started: Instant::now(), shown: 0 }
+    }
+
+    /// Takes the latest levels, "<you> <claude> <1 once connected>"; true when something moved.
+    fn read_level(&mut self) -> bool {
+        let text = std::fs::read_to_string(&self.level_file).unwrap_or_default();
+        let mut levels = text.split_whitespace().map(|level| level.parse().unwrap_or(0.));
+        let you = push_level(&mut self.you, levels.next().unwrap_or(0.));
+        let claude = push_level(&mut self.claude, levels.next().unwrap_or(0.));
+        let connected = !self.live && levels.next() == Some(1.);
+        if connected {
+            (self.live, self.started) = (true, Instant::now());
+        }
+        you || claude || connected
+    }
+
+    /// Asked for a while ago and never connected: refused, or a permission question is still waiting.
+    /// Talk is back then; if the call connects after all, so does its bar.
+    fn given_up(&self) -> bool {
+        self.meter.is_some() && !self.live && self.started.elapsed() > Duration::from_secs(30)
+    }
+
+    /// What is going on, in words. Claude first: its voice from the speakers reaches the microphone too.
+    fn says(&self, state: &TabState) -> &'static str {
+        match state {
+            TabState::NeedsYou(_) => "Answer on screen",
+            _ if self.meter.is_none() => "On a call",
+            _ if !self.live => "Connecting",
+            _ if lately(&self.claude) > 0.15 => "Claude is talking",
+            _ if lately(&self.you) > 0.15 => "Hearing you",
+            TabState::Working => "Claude is working",
+            _ => "Listening",
+        }
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            let _ = meter.kill();
+            let _ = meter.wait();
+        }
+        let _ = std::fs::remove_file(&self.level_file);
+    }
 }
 
 /// What a name being typed belongs to.
@@ -380,7 +469,7 @@ impl Root {
                     Some(session) => (session.cwd, session.title.into(), Some(session.id)),
                     None => (self.home.clone(), "New session".into(), None),
                 };
-                let claude = ClaudeTab { events: EventTail::new(events), settings, session_id, asking: true, stashed: false, called: false };
+                let claude = ClaudeTab { events: EventTail::new(events), settings, session_id, asking: true, stashed: false, call: None };
                 (command, cwd, title, TabState::Ready, Some(claude))
             }
         };
@@ -503,6 +592,18 @@ impl Root {
             });
         }
 
+        // A check of the call's bars with a stand-in `listen`: no call and no microphone.
+        if self.pose.as_deref() == Some("call")
+            && self.swapped.elapsed() > Duration::from_secs(15)
+            && let Some(tab) = self.tabs.first_mut()
+            && let Some(claude) = &mut tab.claude
+        {
+            self.pose = None;
+            tab.state = TabState::Working;
+            claude.call = Some(Call::start(Some(0), self.run_dir.join("pose.level"), None));
+            cx.notify();
+        }
+
         // A check of Talk's keys with no microphone: hangs up where there is no call.
         if self.pose.as_deref() == Some("hangup")
             && self.swapped.elapsed() > Duration::from_secs(15)
@@ -511,7 +612,7 @@ impl Root {
             self.pose = None;
             let id = tab.id;
             if let Some(claude) = &mut tab.claude {
-                claude.called = true;
+                claude.call = Some(Call::start(None, self.run_dir.join("pose.level"), None));
             }
             self.talk(id, window, cx);
         }
@@ -521,6 +622,24 @@ impl Root {
             let Some(claude) = &mut tab.claude else {
                 continue;
             };
+            if let Some(call) = &mut claude.call
+                && let Some(meter) = &mut call.meter
+                && let Ok(Some(status)) = meter.try_wait()
+            {
+                if status.success() {
+                    eprintln!("terminal-beta: the call in tab {} ended", tab.id);
+                    claude.call = None;
+                } else {
+                    call.meter = None;
+                }
+                changed = true;
+            }
+            // The call's clock moves once a second.
+            if let Some(call) = &mut claude.call {
+                let seconds = call.started.elapsed().as_secs();
+                changed |= seconds != call.shown;
+                call.shown = seconds;
+            }
             for event in claude.events.read_new() {
                 if let Some(session_id) = hooks::session_id(&event) {
                     claude.session_id = Some(session_id);
@@ -550,7 +669,7 @@ impl Root {
                         }
                         tab.named = false;
                         tab.title = "Shell".into();
-                        claude.called = false;
+                        claude.call = None;
                     }
                     // A session started in a tab that had ended one: /clear, /resume.
                     TabState::Ready if tab.state == TabState::Shell => {
@@ -863,7 +982,7 @@ impl Root {
         self.notice = match stayed.len() {
             0 => None,
             1 => stayed.pop(),
-            count => Some(format!("{count} sessions could not be moved and stayed.")),
+            count => Some(format!("{count} sessions stayed. The first: {}", stayed.swap_remove(0))),
         };
         cx.notify();
     }
@@ -1107,21 +1226,26 @@ impl Root {
         cx.notify();
     }
 
-    /// Takes the recorder's latest level (it rewrites `<log>.level` ten times a second).
+    /// Takes the recorder's latest level (it rewrites `<log>.level` ten times a second), and the
+    /// levels of each call.
     fn read_level(&mut self, cx: &mut Context<Self>) {
+        for tab in &mut self.tabs {
+            // Read behind other tabs too: the clock starts when the call connects.
+            if let Some(call) = tab.claude.as_mut().and_then(|claude| claude.call.as_mut())
+                && call.read_level()
+                && self.active == Some(tab.id)
+            {
+                cx.notify();
+            }
+        }
         let Some(recorder) = self.recorder.as_ref().filter(|r| !r.stopping) else { return };
         let level = std::fs::read_to_string(recorder.log.with_extension("level"))
             .ok()
             .and_then(|text| text.trim().parse::<f32>().ok())
             .unwrap_or(0.);
-        // In twentieths, and nothing drawn when every bar would stay put (silence costs nothing).
-        let level = (level.clamp(0., 1.) * 20.).round() / 20.;
-        if self.levels.iter().all(|bar| *bar == level) {
-            return;
+        if push_level(&mut self.levels, level) {
+            cx.notify();
         }
-        self.levels.pop_front();
-        self.levels.push_back(level);
-        cx.notify();
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1522,6 +1646,10 @@ impl Root {
         let dot = |size: f32| div().size(px(size)).rounded_full();
         let mark: AnyElement = match &tab.state {
             TabState::NeedsYou(_) => dot(8.).bg(t.accent_mark).into_any_element(),
+            // With Reduce Motion on nothing pulses: a ring, so it is not taken for the Done dot.
+            TabState::Working if cx.reduce_motion() => {
+                dot(8.).border_2().border_color(t.text_primary).into_any_element()
+            }
             TabState::Working => dot(8.)
                 .bg(t.text_primary)
                 .with_animation(
@@ -1674,7 +1802,16 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.terminal_area(front, t, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(TERMINAL_MIN))
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.terminal_area(front, t, cx))
+                            .children(front.and_then(|tab| self.call_bar(tab, t, cx))),
+                    )
                     .when_some(self.transcript_panel(t, cx), |row, panel| row.child(panel))
             )
     }
@@ -1758,20 +1895,105 @@ impl Root {
     }
 
     /// Talk: Claude Code's own voice call in the session in front, where Claude answers out loud.
-    // shortcut: Claude Code does not tell Cargo when a call ends by itself, so the button can still
-    // say Hang up then. That press gets "Not on a call" and the button is Talk again.
+    // shortcut: a call that ends by itself is known only from `listen --call`. Without it the button can
+    // still say Hang up then; that press gets "Not on a call" and the button is Talk again.
     fn talk_pill(&self, tab: &Tab, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let id = tab.id;
-        let off = !can_talk(tab);
-        let called = tab.claude.as_ref().is_some_and(|claude| claude.called);
-        let label = if called { "Hang up" } else { "Talk" };
+        // Hang up is in the bar under the terminal. This keeps its place, so that a press here out of
+        // habit does not land on Record.
+        let called = tab.claude.as_ref().is_some_and(|claude| claude.on_call().is_some());
+        let off = called || !can_talk(tab);
+        let label = if called { "On a call" } else { "Talk" };
         pill("talk-pill", "talk.svg", label, t).when(off, |pill| pill.opacity(0.4).cursor_default()).on_click(
             cx.listener(move |this, event: &ClickEvent, window, cx| {
                 // The second click of a double-click would hang up on the call the first began.
-                if event.click_count() == 1 {
+                if event.click_count() == 1 && !off {
                     this.talk(id, window, cx);
                 }
             }),
+        )
+    }
+
+    /// While a call is on, a bar under the terminal: Claude's spark, what is going on, the sound of
+    /// both sides, and Hang up. The glow and the spark follow the sound.
+    fn call_bar(&self, tab: &Tab, t: Tokens, cx: &mut Context<Self>) -> Option<Div> {
+        let call = tab.claude.as_ref()?.on_call()?;
+        let (id, off) = (tab.id, !can_talk(tab));
+        let (you, claude) = (lately(&call.you), lately(&call.claude));
+        let glow = |alpha: f32| Rgba { a: alpha, ..t.call_glow };
+        let wave = call.you.iter().zip(&call.claude).map(|(you, claude)| {
+            // Whoever is louder: Claude's in Claude's color.
+            let color = if claude > you { t.claude_mark } else { t.text_secondary };
+            div().w(px(3.)).h(px(3. + 29. * you.max(*claude))).rounded(px(2.)).bg(color)
+        });
+        let spark = svg().path("claude.svg").size(px(22. + 10. * claude)).text_color(t.claude_mark);
+        // While Claude works the spark turns once in six seconds and breathes four times: a call is
+        // quiet then, and the words alone look stuck.
+        let spark = if tab.state == TabState::Working {
+            let turn = Animation::new(Duration::from_secs(6)).repeat().with_max_fps(30.);
+            spark
+                .with_animation("call-spark", turn, |spark, at| {
+                    let breath = 1. + 0.14 * (at * 4. * std::f32::consts::TAU).sin();
+                    spark.with_transformation(Transformation::rotate(percentage(at)).with_scaling(size(breath, breath)))
+                })
+                .into_any_element()
+        } else {
+            spark.into_any_element()
+        };
+        Some(
+            div()
+                .h(px(72.))
+                .flex_none()
+                .pl(px(16.))
+                .pr(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .bg(linear_gradient(
+                    0.,
+                    linear_color_stop(glow(0.12 + 0.18 * you.max(claude)), 0.),
+                    linear_color_stop(glow(0.), 1.),
+                ))
+                .child(
+                    div().size(px(32.)).flex_none().flex().items_center().justify_center().child(spark),
+                )
+                .child(
+                    // Wide enough for the longest words, so the wave holds still. In the narrowest
+                    // window the words are cut before Hang up is.
+                    div()
+                        .w(px(116.))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).truncate().child(call.says(&tab.state)))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(if call.live { elapsed(call.shown) } else { String::new() }),
+                        ),
+                )
+                .child(
+                    // A narrow window cuts the oldest bars.
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(3.))
+                        .when(call.meter.is_some(), |space| space.children(wave)),
+                )
+                .child(
+                    filled("hang-up", "Hang up", t)
+                        .when(off, |button| button.opacity(0.4).cursor_default())
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.click_count() == 1 {
+                                this.talk(id, window, cx);
+                            }
+                        })),
+                ),
         )
     }
 
@@ -1782,7 +2004,9 @@ impl Root {
         let Some(claude) = &tab.claude else {
             return;
         };
-        let command = if claude.called { "/voice hangup" } else { "/voice call" };
+        // Kept from here on: the call can end by itself before Return is sent.
+        let hanging_up = claude.on_call().is_some();
+        let command = if hanging_up { "/voice hangup" } else { "/voice call" };
         let terminal = tab.terminal.clone();
         // Control-S puts away words already at the prompt; Claude Code brings them back after.
         if !claude.stashed {
@@ -1796,12 +2020,20 @@ impl Root {
                 // A question can have come up since, and another tab can be in front.
                 this.tick(window, cx);
                 let front = this.active == Some(id);
-                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id && front && can_talk(tab)) else {
+                let may = |tab: &Tab| {
+                    let asking = tab.claude.as_ref().is_none_or(|claude| claude.asking);
+                    can_talk(tab) || hanging_up && !asking && tab.state != TabState::Shell
+                };
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id && front && may(tab)) else {
                     return;
                 };
                 let terminal = tab.terminal.clone();
                 if let Some(claude) = &mut tab.claude {
-                    (claude.called, claude.stashed) = (!claude.called, false);
+                    claude.stashed = false;
+                    claude.call = (!hanging_up).then(|| {
+                        let process = sessions::process_of(&projects_dir(&this.home), &claude.settings);
+                        Call::start(process, this.run_dir.join(format!("call-{id}.level")), read_input(&this.home))
+                    });
                 }
                 press_key(terminal, Keystroke::parse("enter").unwrap(), window, cx);
                 cx.notify();
@@ -1985,33 +2217,15 @@ impl Root {
             // Red is a mark here, never text: as small text it would not clear 4.5:1.
             .child(div().size(px(8.)).rounded(px(4.)).bg(t.record_fill))
             .child(div().text_size(px(12.)).children(clock))
-            .child(
-                div().h(px(14.)).flex().items_center().gap(px(2.)).children(self.levels.iter().map(|level| {
-                    div().w(px(3.)).h(px(3. + 11. * level)).rounded(px(2.)).bg(t.text_secondary)
-                })),
-            )
+            .child(bars(&self.levels, t))
             .child(div().flex_1())
             .child(
-                div()
-                    .id("stop-recording")
-                    .h(px(28.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .bg(t.text_primary)
-                    .text_color(t.bg_page)
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.9))
-                    .active(|style| style.opacity(0.75))
+                filled("stop-recording", "Stop", t)
                     .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                         if event.click_count() == 1 {
                             this.toggle_record(cx);
                         }
-                    }))
-                    .child("Stop"),
+                    })),
             )
     }
 }
@@ -2111,6 +2325,61 @@ fn pill(id: &'static str, icon: &'static str, label: &'static str, t: Tokens) ->
         .child(label)
 }
 
+/// The Mac's Reduce Motion setting, which the toolkit does not look up itself.
+// shortcut: read once when Cargo opens; watch the setting if anyone turns it over while Cargo runs.
+#[cfg(target_os = "macos")]
+fn reduce_motion() -> bool {
+    use objc2::{class, msg_send, runtime::{AnyObject, Bool}};
+    // SAFETY: both are plain NSWorkspace getters, called on the main thread.
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let reduce: Bool = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+        reduce.as_bool()
+    }
+}
+
+/// Adds a level to its bars, in twentieths. False when every bar would stay put, so silence draws nothing.
+fn push_level(levels: &mut VecDeque<f32>, level: f32) -> bool {
+    let level = (level.clamp(0., 1.) * 20.).round() / 20.;
+    if levels.iter().all(|bar| *bar == level) {
+        return false;
+    }
+    levels.pop_front();
+    levels.push_back(level);
+    true
+}
+
+fn bars(levels: &VecDeque<f32>, t: Tokens) -> Div {
+    div().h(px(14.)).flex().items_center().gap(px(2.)).children(
+        levels.iter().map(|level| div().w(px(3.)).h(px(3. + 11. * level)).rounded(px(2.)).bg(t.text_secondary)),
+    )
+}
+
+/// The mean of the last half second: steady enough for the glow, the spark and the words.
+fn lately(levels: &VecDeque<f32>) -> f32 {
+    levels.iter().rev().take(5).sum::<f32>() / 5.
+}
+
+/// The one strong button of a bar: Stop, Hang up.
+fn filled(id: &'static str, label: &'static str, t: Tokens) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(28.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .rounded(px(8.))
+        .bg(t.text_primary)
+        .text_color(t.bg_page)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.9))
+        .active(|style| style.opacity(0.75))
+        .child(label)
+}
+
 /// The few icons the window uses, drawn for this app and built into it.
 struct Icons;
 
@@ -2180,7 +2449,7 @@ fn drop_paths(terminal: Entity<Terminal>, paths: &[PathBuf], window: &mut Window
 /// A call starts at Claude's own prompt only; hanging up also works while Claude is busy.
 fn can_talk(tab: &Tab) -> bool {
     tab.claude.as_ref().is_some_and(|claude| {
-        !claude.asking && (claude.called || matches!(tab.state, TabState::Ready | TabState::Done))
+        !claude.asking && (claude.on_call().is_some() || matches!(tab.state, TabState::Ready | TabState::Done))
     })
 }
 
@@ -3022,6 +3291,8 @@ fn main() {
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        #[cfg(target_os = "macos")]
+        cx.set_reduce_motion(reduce_motion());
         cx.set_menus(menus(std::env::var("TERMINAL_BETA_POSE").as_deref() != Ok("hidden"), false));
         // Closing the input menu leaves Cargo open; closing the main window quits.
         cx.on_window_closed(|cx, _| {
@@ -3063,6 +3334,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_shows_both_sides_and_silence_draws_nothing() {
+        let file = std::env::temp_dir().join(format!("terminal-beta-call-{}.level", std::process::id()));
+        let mut call = Call::start(None, file.clone(), None);
+        assert!(!call.read_level()); // nothing written yet
+        assert_eq!(call.says(&TabState::Ready), "On a call"); // no meter: nothing to go by
+        call.meter = std::process::Command::new("/usr/bin/true").spawn().ok();
+        assert_eq!(call.says(&TabState::Ready), "Connecting");
+        assert!(!call.given_up());
+        call.started -= Duration::from_secs(31);
+        assert!(call.given_up());
+        std::fs::write(&file, "0.500 0.913 1\n").unwrap();
+        assert!(call.read_level());
+        assert!(!call.given_up()); // connected late: the bar is back, its clock at zero
+        assert_eq!(call.started.elapsed().as_secs(), 0);
+        assert_eq!((call.you.back(), call.claude.back()), (Some(&0.5), Some(&0.9)));
+        assert_eq!(call.says(&TabState::Ready), "Claude is talking");
+        std::fs::write(&file, "0.900 0.000 1\n").unwrap();
+        (0..5).for_each(|_| assert!(call.read_level()));
+        assert_eq!(call.says(&TabState::Working), "Hearing you");
+        std::fs::write(&file, "0.000 0.000 1\n").unwrap();
+        assert_eq!((0..60).filter(|_| call.read_level()).count(), CALL_BARS); // the bars run out, then stay still
+        assert_eq!(call.says(&TabState::Working), "Claude is working");
+        assert_eq!(call.says(&TabState::Ready), "Listening");
+        drop(call);
+        assert!(!file.exists());
+    }
 
     #[test]
     fn the_input_row_names_the_input_in_use() {

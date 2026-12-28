@@ -6,6 +6,8 @@
 //   listen FILE...   writes FILE.txt beside each audio file, such as a phone recording
 //   listen --inputs  lists every input the Mac can record from, for Cargo's input menu
 //   listen --meter   writes what the input hears to LISTEN_LEVEL ten times a second, recording nothing
+//   listen --call PID   the same for a voice call in the Claude Code with that process id: "<you> <claude> <1
+//                    once connected>", until the call is over (exits 0)
 //   listen --key     exits 0 when there is an AssemblyAI key on this Mac
 //   (LISTEN_DEVICE and LISTEN_CHANNEL, set by Cargo, pick the device and its input; the Mac's default otherwise)
 // When more than one voice is heard, each saved line says who: `[0:09] Speaker 2: ...` (FluidAudio,
@@ -333,6 +335,17 @@ func text(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
     property(object, selector, nil as Unmanaged<CFString>?, scope: scope, element: element)?.map { $0.takeRetainedValue() as String }
 }
 
+/// A property that lists other audio objects.
+func objects(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+             scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &ids) == noErr else { return [] }
+    return ids
+}
+
 struct InputDevice {
     let id: AudioObjectID
     let uid: String
@@ -344,13 +357,7 @@ struct InputDevice {
 /// Every device the Mac can record from, in the order the Mac lists them.
 func inputDevices() -> [InputDevice] {
     let mac = AudioObjectID(kAudioObjectSystemObject)
-    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
-                                             mElement: kAudioObjectPropertyElementMain)
-    var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(mac, &address, 0, nil, &size) == noErr else { return [] }
-    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-    guard AudioObjectGetPropertyData(mac, &address, 0, nil, &size, &ids) == noErr else { return [] }
-    return ids.compactMap { id in
+    return objects(mac, kAudioHardwarePropertyDevices).compactMap { id in
         var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
                                                  mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
         var bytes: UInt32 = 0
@@ -436,48 +443,203 @@ func describe(_ input: AVAudioInputNode, _ channel: Int) -> String {
 /// A peak as Cargo's bars show it: -50 dB to 0 dB as 0 to 1.
 func meterLevel(_ peak: Float) -> Float { min(max((20 * log10(max(peak, 0.00001)) + 50) / 50, 0), 1) }
 
-/// `listen --meter`: the test in Cargo's Settings. Listens to the picked input (LISTEN_DEVICE,
-/// LISTEN_CHANNEL) and writes its level to LISTEN_LEVEL until Cargo ends it or goes away. Keeps nothing.
-func meter() async {
-    let parent = getppid()
-    guard let path = ProcessInfo.processInfo.environment["LISTEN_LEVEL"],
-          await AVCaptureDevice.requestAccess(for: .audio) else { exit(1) }
-    let env = ProcessInfo.processInfo.environment
-    let engine = AVAudioEngine()
-    let input = engine.inputNode
-    let device = env["LISTEN_DEVICE"]
-    let wanted = env["LISTEN_CHANNEL"].flatMap(Int.init).map { max($0, 1) } ?? 1
-    var recent: Float = 0 // a stale read only moves a bar
-    /// Listens to the pick (the Mac's default when it is gone). Exits when nothing can be heard, so
-    /// Cargo says so rather than showing still bars.
-    func listen() {
+/// One input's loudness. Records and keeps nothing. Used from the main queue only.
+final class Ear {
+    private let engine = AVAudioEngine()
+    private var recent: Float = 0 // a stale read only moves a bar
+
+    /// The level since the last ask, 0 to 1.
+    func level() -> Float {
+        defer { recent = 0 }
+        return meterLevel(recent)
+    }
+
+    /// Listens to this device's input (the Mac's default when it is nil or gone). False when nothing can be heard.
+    func listen(to device: String?, _ wanted: Int) -> Bool {
+        let input = engine.inputNode
+        engine.stop()
         input.removeTap(onBus: 0)
         var channel = wanted
         if let device, !use(device, for: input) { channel = 1 }
         oneChannel(input, channel)
         let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { exit(1) }
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
-            guard let source = buffer.floatChannelData?[0] else { return }
+        guard format.sampleRate > 0, format.channelCount > 0 else { return false }
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+            guard let self, let source = buffer.floatChannelData?[0] else { return }
             for i in 0..<Int(buffer.frameLength) { recent = max(recent, abs(source[i])) }
         }
-        guard (try? engine.start()) != nil else { exit(1) }
+        return (try? engine.start()) != nil
     }
-    listen()
-    // An unplug, a replug or a new default stops the engine: listen again.
-    keep.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
-                                                       queue: .main) { _ in listen() })
-    let bars = DispatchSource.makeTimerSource(queue: .main)
-    bars.schedule(deadline: .now(), repeating: 0.1)
-    bars.setEventHandler {
+
+    /// An unplug, a replug or a new default stops the engine: `again` should listen again.
+    func onChange(_ again: @escaping () -> Void) {
+        keep.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
+                                                           queue: .main) { _ in again() })
+    }
+}
+
+/// The input number picked in Cargo's menu, from 1.
+func pickedChannel() -> Int { ProcessInfo.processInfo.environment["LISTEN_CHANNEL"].flatMap(Int.init).map { max($0, 1) } ?? 1 }
+
+/// Runs `tick` on the main queue ten times a second until the process ends.
+func tenTimesASecond(_ tick: @escaping () -> Void) {
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now(), repeating: 0.1)
+    timer.setEventHandler(handler: tick)
+    timer.resume()
+    keep.append(timer)
+}
+
+/// `listen --meter`: the test in Cargo's Settings. Listens to the picked input (LISTEN_DEVICE,
+/// LISTEN_CHANNEL) and writes its level to LISTEN_LEVEL until Cargo ends it or goes away. Keeps nothing.
+/// Exits when nothing can be heard, so Cargo says so rather than showing still bars.
+func meter() async {
+    let parent = getppid()
+    let env = ProcessInfo.processInfo.environment
+    guard let path = env["LISTEN_LEVEL"], await AVCaptureDevice.requestAccess(for: .audio) else { exit(1) }
+    DispatchQueue.main.async {
+        let ear = Ear()
+        let listen = { if !ear.listen(to: env["LISTEN_DEVICE"], pickedChannel()) { exit(1) } }
+        listen()
+        ear.onChange(listen)
+        tenTimesASecond {
+            if getppid() != parent { exit(0) }
+            try? String(format: "%.3f\n", ear.level()).write(toFile: path, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+/// Whether this process has a microphone open now.
+func usesMicrophone(_ process: AudioObjectID) -> Bool {
+    property(process, kAudioProcessPropertyIsRunningInput, UInt32(0)) == 1
+}
+
+func parent(of pid: pid_t) -> pid_t? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? pid_t(info.pbi_ppid) : nil
+}
+
+/// The part of this Claude Code that holds its voice call, while the call is live: a child process using a microphone.
+func liveCall(in claude: pid_t) -> AudioObjectID? {
+    objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList).first { process in
+        usesMicrophone(process) && property(process, kAudioProcessPropertyPID, pid_t(0)).flatMap(parent(of:)) == claude
+    }
+}
+
+/// Ticks (tenths of a second) with no call after one was seen.
+struct CallWatch {
+    private var seen = false
+    private var missing = 0
+
+    /// True when the call is over. Five seconds, for a quick Hang up and Talk. One that never started is
+    /// never over: a permission question can hold it up, and Cargo stops waiting for it by itself.
+    mutating func over(live: Bool) -> Bool {
+        seen = seen || live
+        missing = live ? 0 : missing + 1
+        return seen && missing > 50
+    }
+}
+
+/// `listen --call PID`: both sides of a voice call, as loudness only. Nothing is kept. Exits 0 when the call is
+/// over. With no microphone permission "you" stays at 0 and the rest goes on.
+// shortcut: a call muted with its microphone left open still moves "you"; nothing outside Claude Code says it is muted.
+func call(in claude: pid_t) {
+    let parent = getppid()
+    let env = ProcessInfo.processInfo.environment
+    guard let path = env["LISTEN_LEVEL"] else { exit(1) }
+    let ear = Ear()
+    var allowed = false, hearsYou = false
+    var process: AudioObjectID?
+    var pid: pid_t = 0
+    var device: String?
+    var spoken: Float = 0 // a stale read only moves a bar
+    var stopHearing: (() -> Void)?
+    var hearsClaude = false // true also while macOS asks
+    var asked = 0 // the tick Claude's side was last tried
+    var watch = CallWatch()
+    var ticks = 0
+    let listen = {
+        // The picked input number is the picked device's: on another device it is the first.
+        if allowed, let device { hearsYou = ear.listen(to: device, device == env["LISTEN_DEVICE"] ? pickedChannel() : 1) }
+    }
+    ear.onChange(listen)
+    AVCaptureDevice.requestAccess(for: .audio) { yes in
+        DispatchQueue.main.async { allowed = yes; listen() }
+    }
+    tenTimesASecond {
         if getppid() != parent { exit(0) }
-        let level = meterLevel(recent)
-        recent = 0
-        try? String(format: "%.3f\n", level).write(toFile: path, atomically: true, encoding: .utf8)
+        ticks += 1
+        // The call lasts as long as its process: muted, that may close its microphone.
+        if process != nil, kill(pid, 0) != 0 { process = nil }
+        if process == nil, ticks % 3 == 0, let live = liveCall(in: claude) {
+            process = live
+            pid = property(live, kAudioProcessPropertyPID, pid_t(0)) ?? 0
+            stopHearing?()
+            (stopHearing, hearsClaude, asked, device) = (nil, false, 0, nil)
+        }
+        if watch.over(live: process != nil) { exit(0) }
+        var you: Float = 0
+        if let process {
+            // Again every five seconds when it could not start.
+            if !hearsClaude, asked == 0 || ticks - asked >= 50 {
+                (hearsClaude, asked) = (true, ticks)
+                let live = process
+                // Its own queue: macOS asks once whether Cargo may hear another app's sound, and this can wait
+                // for the answer. Refused, Claude's bars stay still and the rest goes on.
+                DispatchQueue.global().async {
+                    let stop = hear(live) { spoken = max(spoken, $0) }
+                    DispatchQueue.main.async {
+                        if this(live) { (stopHearing, hearsClaude) = (stop, stop != nil) } else { stop?() }
+                    }
+                }
+            }
+            // The call can move to another microphone, and one that is still waking up may not start at once.
+            let now = objects(process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput).first
+                .flatMap { text($0, kAudioDevicePropertyDeviceUID) }
+            if let now, now != device || !hearsYou && ticks % 10 == 0 {
+                device = now
+                listen()
+            }
+            let level = ear.level()
+            if usesMicrophone(process) { you = level }
+        }
+        let levels = String(format: "%.3f %.3f %d\n", you, meterLevel(spoken), process == nil ? 0 : 1)
+        spoken = 0
+        try? levels.write(toFile: path, atomically: true, encoding: .utf8)
     }
-    bars.resume()
-    keep.append(bars)
-    keep.append(engine)
+    func this(_ live: AudioObjectID) -> Bool { process == live }
+}
+
+/// Hands over the peaks of what a process plays, which still goes to the speakers. Returns how to stop, or
+/// nil when it could not start. macOS removes both private devices when this process ends.
+func hear(_ process: AudioObjectID, _ heard: @escaping (Float) -> Void) -> (() -> Void)? {
+    let what = CATapDescription(stereoMixdownOfProcesses: [process])
+    what.isPrivate = true
+    var tap = AudioObjectID(0), device = AudioObjectID(0)
+    var reader: AudioDeviceIOProcID?
+    guard AudioHardwareCreateProcessTap(what, &tap) == noErr else { return nil }
+    let stop = {
+        if let reader { AudioDeviceStop(device, reader); AudioDeviceDestroyIOProcID(device, reader) }
+        if device != 0 { AudioHardwareDestroyAggregateDevice(device) }
+        AudioHardwareDestroyProcessTap(tap)
+    }
+    let around: [String: Any] = [
+        kAudioAggregateDeviceNameKey: "Cargo call meter",
+        kAudioAggregateDeviceUIDKey: UUID().uuidString,
+        kAudioAggregateDeviceIsPrivateKey: true,
+        kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: what.uuid.uuidString]],
+    ]
+    guard AudioHardwareCreateAggregateDevice(around as CFDictionary, &device) == noErr,
+          AudioDeviceCreateIOProcIDWithBlock(&reader, device, nil, { _, input, _, _, _ in
+              for buffer in UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)) {
+                  guard let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                  var peak: Float = 0
+                  for i in 0..<Int(buffer.mDataByteSize) / MemoryLayout<Float>.size { peak = max(peak, abs(samples[i])) }
+                  heard(peak)
+              }
+          }) == noErr, AudioDeviceStart(device, reader) == noErr else { stop(); return nil }
+    return stop
 }
 
 var keep: [Any] = [] // the engine, the signal watchers and the observer live until the process ends
@@ -711,7 +873,14 @@ func selftest() async -> Int32 {
     var refused = false
     do { _ = try await assemblyLines(of: "x", every: 0) { _ in throw NSError(domain: assemblyRefusal, code: 0) } } catch { refused = true }
     print("waited through \(asked.count) asks: \(waited.flatMap { $0 } ?? []); a refusal ends it: \(refused)")
-    let pass = first == "same second" && second == "same second (2)" && frames > 40000
+    // A call: 5 seconds without its process is over; a shorter gap is not, nor one that never started.
+    var refusedCall = CallWatch(), droppedCall = CallWatch()
+    let never = (1...400).first { _ in refusedCall.over(live: false) }
+    let gap = (1...60).contains { droppedCall.over(live: $0 % 40 == 1) }
+    let ended = (1...400).first { _ in droppedCall.over(live: false) }
+    let mine = parent(of: getpid()) == getppid()
+    print("call watch: never started ends: \(never != nil), a gap ends it: \(gap), dropped ends after \(ended ?? 0); parent found: \(mine)")
+    let pass = never == nil && !gap && ended == 32 && mine && first == "same second" && second == "same second (2)" && frames > 40000
         && lines == ["[0:00] Speaker 1: Okay.", "[1:02:09] Speaker 2: Agreed.", "[1:02:10] Hm.", "[0:00] Okay."]
         && waited == ["[0:00] Okay."] && asked == ["transcript/x", "transcript/x", "transcript/x", "transcript/x/sentences"] && refused
     print(pass ? "PASS" : "FAIL")
@@ -723,6 +892,7 @@ if files == ["--inputs"] { exit(listInputs()) }
 if files == ["--key"] { exit(assemblyKey() == nil ? 1 : 0) }
 Task {
     if files == ["--selftest"] { exit(await selftest()) }
+    if files.first == "--call", files.count == 2, let claude = pid_t(files[1]) { return DispatchQueue.main.async { call(in: claude) } }
     if files == ["--meter"] { await meter() } else if files.isEmpty { await record() } else { exit(await transcribe(files: files)) }
 }
 dispatchMain()

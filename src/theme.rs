@@ -24,6 +24,8 @@ pub struct Tokens {
     /// Claude's spark on New session, in Claude's color: a logo, not a state, so it is the one
     /// place that color appears without meaning "waiting on you".
     pub claude_mark: Rgba,
+    /// The light at the foot of a voice call, as in the Claude app. Alpha is added where it is used.
+    pub call_glow: Rgba,
     pub terminal: TerminalTheme,
 }
 
@@ -79,6 +81,7 @@ const DARK: Palette = Palette {
 const RECORD_ICON: u32 = 0xFFFFFF;
 /// Claude's own orange, on the sidebar in both modes.
 const CLAUDE_MARK: u32 = 0xC96442;
+const CALL_GLOW: u32 = 0x5B8FD0;
 
 pub fn is_dark(appearance: WindowAppearance) -> bool {
     matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
@@ -101,6 +104,7 @@ pub fn tokens(dark: bool) -> Tokens {
         record_fill: rgb(p.record),
         record_icon: rgb(RECORD_ICON),
         claude_mark: rgb(CLAUDE_MARK),
+        call_glow: rgb(CALL_GLOW),
         terminal: TerminalTheme::new(
             terminal_color(p.bg_page),
             terminal_color(p.text_primary),
@@ -145,7 +149,10 @@ mod tests {
         for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
             let selected = blend(p.tint, p.tint_alpha[2], p.bg_sidebar);
             let waiting = blend(p.accent_mark, p.accent_fill_alpha, p.bg_sidebar);
+            // The call bar's glow at its strongest (0.30).
+            let glow = blend(CALL_GLOW, 77, p.bg_page);
             let checks = [
+                ("secondary on the call glow", p.text_secondary, glow),
                 ("primary on page", p.text_primary, p.bg_page),
                 ("secondary on page", p.text_secondary, p.bg_page),
                 ("primary on sidebar", p.text_primary, p.bg_sidebar),

@@ -64,7 +64,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Cargo records your microphone when you press Record and turns it into text.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Cargo records your microphone when you press Record and turns it into text. During a voice call it only shows how loud you are.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Cargo shows how loud Claude is during a voice call. Nothing is recorded.</string>
 </dict>
 </plist>
 PLIST
